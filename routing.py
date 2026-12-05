@@ -127,7 +127,8 @@ def request_category(context, requested=""):
     if requested in {"technical", "technical problem", "support", "blocked", "incident"}:
         return "technical"
     if re.search(r"\b(?:isn t working|doesn t work|can t (?:see|access|open)|don t see|cannot (?:see|open|access)|"
-                 r"not working|technical problem|error|failed|blocked|missing)\b", context):
+                 r"not working|technical (?:help|problem|support)|help (?:using|with)|troubleshoot\w*|"
+                 r"error|failed|blocked|missing|broken)\b", context):
         return "technical"
     if re.search(r"\b(?:access|provision|permission|request an account|new account)\b", context):
         return "access"
@@ -167,39 +168,114 @@ def guide_contact(method, assignment_contact, request, provisioning):
     }
 
 
-def result(status, detail, rule=None, *, reason_code=None):
+def result(status, detail, rule=None, *, reason_code=None, employee=None):
     return {
         "status": status, "reason_code": reason_code,
-        "owner": rule["owner"] if status == "matched" else None if status == "contact_only" else FALLBACK,
-        "detail": detail, "rule": rule, "contact": rule.get("contact") if rule else None, "at": timestamp(),
+        "owner": rule["owner"] if status == "matched" else None if status in {"contact_only", "notes_only"} else FALLBACK,
+        "detail": detail, "rule": rule, "contact": rule.get("contact") if rule else None,
+        "employee": employee, "at": timestamp(),
     }
 
 
-def decide_rows(rows, context, application="", request_type=""):
-    if isinstance(context, str):
-        context = [context]
-    conversation = normalized(" ".join(str(turn) for turn in context))
-    application = normalized(application)
-    request = request_category(conversation, request_type)
-    matches = []
-    matched_service = False
+def service_records(rows):
     for number, raw in enumerate(rows, start=2):
-        row = [str(value).strip() if value is not None else "" for value in raw]
+        row = [str(value) if value is not None else "" for value in raw]
+        row = [value if index == 5 else value.strip() for index, value in enumerate(row)]
         row += [""] * (len(HEADERS) - len(row))
-        service, provisioning, support, method, contact, notes, links, source, version, kind, editable, specific, required, extra = row[:len(HEADERS)]
-        if not service or kind.casefold() not in {"", "service", "rule"}:
+        if row[0] and row[9].casefold() in {"", "service", "rule"}:
+            yield number, row, name_phrases(row[0], row[10])
+
+
+def mentioned_services(records, turn):
+    mentions = []
+    for _, row, phrases in records:
+        for phrase in phrases:
+            for match in re.finditer(rf"(?<!\S){re.escape(phrase)}(?!\S)", turn):
+                mentions.append((row[0].casefold(), *match.span()))
+    # A shorter alias inside a longer service name is part of the same mention.
+    return {service for service, start, end in mentions if not any(
+        other_start <= start and end <= other_end and (start, end) != (other_start, other_end)
+        for _, other_start, other_end in mentions
+    )}
+
+
+def employee_fields(*items):
+    return [{"label": label, "value": value} for label, value in items if value]
+
+
+def employee_guidance(rule, intent, notes_only):
+    service, contact, notes = rule["service"], rule["contact"], rule["conditions"]
+    query = intent in {"contact", "access_contact", "support_contact"}
+    if query and contact:
+        access = intent == "access_contact" or rule["request_type"] == "access"
+        if access and contact["purpose"] == "support":
+            text = f"The guide lists no access contact for {service}. For support, it lists {contact['text']}."
+            if contact["provisioning_owner_missing"]:
+                text += " The provisioning owner field is blank."
+        else:
+            text = f"The guide lists the {contact['purpose']} contact for {service} as {contact['text']}."
+        return {"kind": "contact", "text": text,
+                "fields": employee_fields(("Service", service), (contact["purpose"].capitalize() + " contact", contact["text"]))}
+    if notes_only:
+        return {"kind": "notes", "text": notes, "fields": employee_fields(("Guide notes", notes))}
+    if intent == "information":
+        fields = employee_fields(
+            ("Service", service), ("Provisioning owner", rule["provisioning_owner"]),
+            ("Support owner", rule["support_owner"]), ("Support method", rule["support_method"]),
+            ("Support contact", contact["text"] if contact and not rule["support_method"] else ""),
+            ("Guide notes", notes if notes.strip() else ""),
+        )
+        return {"kind": "summary", "text": "\n".join(f"{item['label']}: {item['value']}" for item in fields), "fields": fields}
+    return None
+
+
+def decide_rows(rows, context, application="", request_type="", *, intent="unspecified"):
+    records = list(service_records(rows))
+    turns = [normalized(turn) for turn in ([context] if isinstance(context, str) else context)]
+    latest = turns[-1] if turns else ""
+    application = normalized(application)
+    names = mentioned_services(records, latest)
+    service_turn = max(0, len(turns) - 1)
+    explicitly_new_service = not names and has_phrase(latest, application)
+    for index in range(len(turns) - 2, -1, -1):
+        if names or explicitly_new_service:
+            break
+        names = mentioned_services(records, turns[index])
+        if names:
+            service_turn = index
+    if not names:
+        names = mentioned_services(records, application)
+    if not names:
+        return result("missing", "No service or alias in the routing guide matched this request.",
+                      reason_code="service_not_found")
+    if len(names) > 1:
+        services = sorted({row[0] for _, row, _ in records if row[0].casefold() in names})
+        return result("ambiguous", "The latest service mention could refer to more than one guide service.",
+                      reason_code="ambiguous_service") | {"services": services}
+
+    if intent == "information":
+        request = ""
+    elif intent in {"access_contact", "support_contact"}:
+        request = "access" if intent == "access_contact" else "technical"
+    else:
+        request = request_category(latest) or request_category("", request_type)
+        if not request:
+            request = next((category for turn in reversed(turns[service_turn:-1])
+                            if (category := request_category(turn))), "")
+    conversation = " ".join(turns)
+    matches = []
+    for number, row, _ in records:
+        service, provisioning, support, method, contact, notes, links, source, version, _, _, specific, required, _ = row[:len(HEADERS)]
+        if service.casefold() not in names:
             continue
-        phrases = name_phrases(service, editable)
-        if not any(has_phrase(conversation, phrase) or has_phrase(application, phrase) for phrase in phrases):
-            continue
-        matched_service = True
         specific = normalized(specific)
         specific_type = request_category("", specific)
-        if specific not in {"", "any", "all"} and specific_type != request:
+        if specific not in {"", "any", "all"} and (not specific_type or request and specific_type != request):
             continue
         requirements = split_phrases(required)
         if not all(has_phrase(conversation, phrase) for phrase in requirements):
             continue
+        notes_only = bool(notes.strip()) and not any(normalized(value) not in NO_VALUE for value in (support, method, contact))
         provisioning, support = named_owner(provisioning), named_owner(support)
         if request == "access":
             owner = provisioning
@@ -216,34 +292,34 @@ def decide_rows(rows, context, application="", request_type=""):
             "assignment_contact": contact or None, "contact": guide_contact(method, contact, request, provisioning),
             "links": links.splitlines(), "row": number, "source_url": source, "source_version": version,
         }
-        matches.append((service.casefold(), bool(specific_type), len(requirements), rule, provisioning, support))
+        matches.append((bool(specific_type), len(requirements), rule, notes_only))
     if not matches:
-        if matched_service:
-            return result("missing", "The routing guide lists the service, but no rule applies to this request type or its conditions.",
-                          reason_code="no_applicable_rule")
-        return result("missing", "No service or alias in the routing guide matched this request.",
-                      reason_code="service_not_found")
-    if len({entry[0] for entry in matches}) == 1:
-        best = max((entry[1], entry[2]) for entry in matches)
-        matches = [entry for entry in matches if entry[1:3] == best]
+        return result("missing", "The routing guide lists the service, but no rule applies to this request type or its conditions.",
+                      reason_code="no_applicable_rule")
+    best = max((entry[0] if request else not entry[0], entry[1]) for entry in matches)
+    matches = [entry for entry in matches if (entry[0] if request else not entry[0], entry[1]) == best]
     if len(matches) != 1:
         return result("ambiguous", "More than one routing guide rule could apply. Review the request and choose an owner.",
                       reason_code="ambiguous_rule")
-    _, _, _, rule, provisioning, support = matches[0]
+    _, _, rule, notes_only = matches[0]
+    employee = employee_guidance(rule, intent, notes_only)
     if not rule["owner"]:
         contact = rule["contact"]
-        if contact and (request or not (provisioning or support)):
+        if contact and (request or not (rule["provisioning_owner"] or rule["support_owner"])):
             detail = f"The routing guide lists {contact['text']} as a {contact['purpose']} contact for {rule['service']}."
-            detail += (" The provisioning owner is blank." if request == "access"
+            detail += (" The provisioning owner is blank." if request == "access" and contact["provisioning_owner_missing"]
                        else " The guide lists no assignment owner for this request.")
-            return result("contact_only", detail, rule, reason_code="contact_without_owner")
-        if not request and (provisioning or support):
+            return result("contact_only", detail, rule, reason_code="contact_without_owner", employee=employee)
+        if notes_only:
+            return result("notes_only", f"The routing guide includes notes for {rule['service']}.", rule,
+                          reason_code="notes_available", employee=employee)
+        if not request and (rule["provisioning_owner"] or rule["support_owner"]):
             return result("ambiguous", "The guide separates access from technical support. The request type is unclear.",
-                          rule, reason_code="request_type_unclear")
+                          rule, reason_code="request_type_unclear", employee=employee)
         return result("missing", "The matching guide row has no owner or contact for this request type.", rule,
-                      reason_code="owner_not_listed")
+                      reason_code="owner_not_listed", employee=employee)
     return result("matched", f"Matched {rule['service']} in routing guide row {rule['row']}.", rule,
-                  reason_code="owner_matched")
+                  reason_code="owner_matched", employee=employee)
 
 
 class SheetRouter:
@@ -378,7 +454,7 @@ class SheetRouter:
                 self.record("error", "read", str(error))
             return self.status()
 
-    def decide(self, context, application="", request_type=""):
+    def decide(self, context, application="", request_type="", *, intent="unspecified"):
         with self.lock:
             live_error = None
             rows = None
@@ -408,7 +484,7 @@ class SheetRouter:
                     decision = result("unavailable", detail, reason_code="guide_unavailable") | provenance
                     self.remember_routing(decision)
                     return decision
-            decision = decide_rows(rows, context, application, request_type) | provenance
+            decision = decide_rows(rows, context, application, request_type, intent=intent) | provenance
             if decision["source"] == "live_sheet" and decision["rule"]:
                 decision["source_version"] = decision["rule"]["source_version"] or None
             self.remember_routing(decision)

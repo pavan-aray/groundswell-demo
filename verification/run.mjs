@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { freePort, launchApp, launchChrome, request, until } from './chrome.mjs';
 import { assertMissing, conversation, flaggedLearning, scheduledLearning } from './workflows.mjs';
 import { reviewer, routingAndClock, walkthrough } from './v3.mjs';
+import { evidenceV4, jiraOptIn, routingV4 } from './v4.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const runDirectory = join(root, 'verification', 'runs', `workflow-${Date.now()}`);
@@ -19,13 +20,17 @@ const report = {
   createdAt: new Date().toISOString(),
   platform: `${os.platform()} ${os.release()}`, cpu: os.cpus()[0]?.model,
   logicalProcessors: os.availableParallelism(), memoryGiB: Math.round(os.totalmem() / 1024 ** 3),
-  assertions: [], inferences: [], errors: [],
+  assertions: [], inferences: [], observations: [], errors: [],
 };
 await mkdir(runDirectory, { recursive: true });
 
 function passed(label) {
   report.assertions.push(label);
   console.log(`PASS  ${label}`);
+}
+
+function observe(label, result) {
+  report.observations.push({ label, result });
 }
 
 async function modelCalls(browser, route, from, description) {
@@ -36,7 +41,7 @@ async function modelCalls(browser, route, from, description) {
   return result;
 }
 
-function inference(channel, question, answer, record) {
+function inference(channel, question, answer, record = {}) {
   if (answer.model_status === 'not_needed') {
     assert.equal(answer.elapsed_ms, null);
   } else {
@@ -99,22 +104,39 @@ async function slack(browser, text, fresh = true) {
   return { thread, answer, record };
 }
 
-async function jira(browser, text) {
+async function jiraIntake(browser, text) {
   await selectView(browser, 'jira');
   await browser.click('jira-new');
   const from = browser.records.length;
   await browser.fill('jira-input', text);
   await browser.click('jira-create');
-  const record = await modelCalls(browser, '/api/jira/create', from, 'a Jira private suggestion');
+  const record = await modelCalls(browser, '/api/jira/create', from, 'new simulated Jira intake');
   const { ticket } = record.response;
-  const answer = inference('Jira', text, ticket.suggestion, record);
   await until(() => browser.evaluate(`location.hash === '#jira/${ticket.key}'`), `selected Jira ticket ${ticket.key}`);
-  await contains(browser, 'Private analyst suggestion');
+  await workspaceIdle(browser);
+  assert.equal(ticket.suggestion, null);
+  assert.equal(ticket.model_requests.length, 0);
+  assert.equal(ticket.replies.length, 0);
+  return { ticket, record };
+}
+
+async function jiraUse(browser, intake) {
+  const from = browser.records.length;
+  await browser.click('jira-use-dottie');
+  const record = await modelCalls(browser, '/api/jira/ask', from, 'an explicit Use Dottie request');
+  const { ticket } = record.response;
+  const answer = inference('Jira', intake.ticket.question, ticket.suggestion, record);
+  await until(() => browser.text('jira-suggestion'), `private Dottie suggestion for ${ticket.key}`);
   await contains(browser, answer.text.split('\n')[0]);
-  assert.equal(ticket.owner, 'Dottie');
-  assert.equal(ticket.status, 'open');
+  assert.equal(ticket.key, intake.ticket.key);
+  assert.equal(ticket.owner, intake.ticket.owner);
+  assert.equal(ticket.status, intake.ticket.status);
   assert.equal(ticket.replies.length, 0);
   return { ticket, answer, record };
+}
+
+async function jira(browser, text) {
+  return jiraUse(browser, await jiraIntake(browser, text));
 }
 
 async function jiraDiagnostics(browser, model, match) {
@@ -149,7 +171,7 @@ async function saveProposal(browser, steps, key) {
   return (await modelCalls(browser, '/api/review/edit', from, 'saved article draft')).response.proposal;
 }
 
-async function forwardOllama(port) {
+async function forwardOllama(port, onChat = undefined) {
   const proxy = createServer(async (incoming, outgoing) => {
     try {
       if (!['/api/tags', '/api/chat'].includes(incoming.url)) {
@@ -158,6 +180,7 @@ async function forwardOllama(port) {
       }
       const parts = [];
       for await (const part of incoming) parts.push(part);
+      if (incoming.url === '/api/chat' && incoming.method === 'POST') onChat?.();
       const response = await fetch(ollamaUrl + incoming.url, {
         method: incoming.method, body: parts.length ? Buffer.concat(parts) : undefined,
         headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(40_000),
@@ -230,7 +253,7 @@ async function outage(browser, { app, modelPort, directory }) {
     assert.equal(updated.model_requests.length, jiraOutage.ticket.model_requests.length + 1);
     assert.equal(updated.replies.length, 0);
     assertMissing(inference('Jira Retry', question, updated.suggestion, jiraRetry));
-    await contains(browser, 'Private analyst suggestion');
+    assert.match(await browser.text('jira-suggestion'), /private/i);
     await jiraDiagnostics(browser, 'Classified by local Qwen', 'No matching approved article');
     assert.equal((await state(app)).tickets.filter(row => row.question === question).length, 1);
     passed('Jira retries the same literal request and logs both attempts without sending an employee reply');
@@ -267,7 +290,7 @@ async function runCase(name, test) {
   if (requestedCases.length && !requestedCases.includes(name)) return;
   const directory = join(runDirectory, name);
   await mkdir(directory, { recursive: true });
-  const modelPort = name.startsWith('outage') || name === 'timeout' ? await freePort() : undefined;
+  const modelPort = ['outage', 'timeout', 'jira-opt-in'].includes(name) ? await freePort() : undefined;
   const config = { ollamaUrl: modelPort ? `http://127.0.0.1:${modelPort}` : ollamaUrl,
     extraArgs: name === 'timeout' ? ['--no-sheet', '--model-timeout', '0.8'] : ['--no-sheet'] };
   const control = {
@@ -311,13 +334,14 @@ if (!requestedCases.length || requestedCases.some(name => name !== 'timeout')) {
   assert.ok(tags.models.some(model => (model.name || model.model) === 'qwen3:1.7b'), 'Qwen3 1.7B must be available');
 }
 
-const helpers = { passed, modelCalls, contains, state, selectView,
-  slack, jira, jiraDiagnostics, runManualReview, selectProposal, saveProposal };
+const helpers = { passed, observe, inference, modelCalls, contains, state, selectView, workspaceIdle,
+  slack, jira, jiraIntake, jiraUse, jiraDiagnostics, runManualReview, selectProposal, saveProposal, forwardOllama };
 const withHelpers = test => (browser, control) => test(browser, control, helpers);
 const workflows = {
   acceptance: withHelpers(flaggedLearning), timer: withHelpers(scheduledLearning),
   conversation: withHelpers(conversation), outage, timeout,
   'routing-clock': withHelpers(routingAndClock), reviewer: withHelpers(reviewer), walkthrough: withHelpers(walkthrough),
+  'v4-routing': withHelpers(routingV4), 'v4-evidence': withHelpers(evidenceV4), 'jira-opt-in': withHelpers(jiraOptIn),
 };
 for (const caseName of requestedCases) assert.ok(Object.hasOwn(workflows, caseName), `Unknown verification case ${caseName}`);
 for (const [name, test] of Object.entries(workflows)) {

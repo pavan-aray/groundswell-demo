@@ -30,7 +30,7 @@ async function assign(browser, ticket, h) {
   assert.equal(assigned.key, ticket.key);
   assert.notEqual(assigned.owner, 'Dottie');
   const event = assigned.history.at(-1);
-  assert.equal(event.from, 'Dottie');
+  assert.equal(event.from, ticket.owner);
   assert.equal(event.to, assigned.owner);
   assert.ok(event.reason && Date.parse(event.at));
   await h.contains(browser, assigned.owner);
@@ -48,6 +48,7 @@ async function createClaudeResolution(browser, h) {
   await browser.fillSelector(`${form} [name="confirmation"]`, 'I found Claude and sent the access request successfully.');
   await browser.fillSelector(`${form} [name="kind"]`, 'reusable');
   await browser.fillSelector(`${form} [name="topic"]`, claude.topic);
+  await browser.fillSelector(`${form} [name="applicability"]`, 'Fictional employees requesting access to the demo Claude application.');
   const from = browser.records.length;
   await browser.click('jira-resolve');
   const { ticket } = (await h.modelCalls(browser, '/api/jira/resolve', from, 'Claude resolution')).response;
@@ -98,7 +99,7 @@ async function checkArticleVisible(browser, result, product, proposal, h, isJira
     assert.equal(result.ticket.question, product.jiraQuestion);
     assert.match(result.ticket.title, new RegExp(product.name, 'i'));
     assert.equal(result.ticket.replies.length, 0);
-    assert.match(await browser.text('jira-suggestion'), /Private analyst suggestion/);
+    assert.match(await browser.text('jira-suggestion'), /private/i);
     assert.equal(await browser.text('jira-employee-reply'), '');
   } else {
     await h.contains(browser, 'Employee-visible');
@@ -119,7 +120,7 @@ export async function flaggedLearning(browser, control, h) {
   assert.match(before.ticket.title, /groundswell/i);
   assertMissing(before.answer);
   assert.ok(before.ticket.model_requests.length);
-  await h.contains(browser, 'Private analyst suggestion');
+  assert.match(await browser.text('jira-suggestion'), /private/i);
   await h.jiraDiagnostics(browser, 'Classified by local Qwen', 'No matching approved article');
   h.passed('Jira’s literal wheres groundswell request reaches Qwen and separately reports no published match');
 
@@ -219,7 +220,7 @@ export async function scheduledLearning(browser, control, h) {
   assert.ok(current.tickets.filter(ticket => sources.includes(ticket.key)).every(ticket => !ticket.flagged));
   await h.contains(browser, 'Scheduled review');
   await browser.screenshot(join(directory, 'both-scheduled-proposals.png'));
-  h.passed('The real timer discovers the two unflagged app resolutions through recorded Dottie handoffs');
+  h.passed('The real timer discovers the two unflagged app resolutions through recorded intake handoffs');
 
   const repeated = await until(async () => {
     const read = await h.state(app);

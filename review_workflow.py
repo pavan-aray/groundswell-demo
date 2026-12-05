@@ -42,10 +42,15 @@ def evidence_gaps(resolution, draft=None):
     if not resolution:
         return [{"code": "source", "label": "Linked resolution", "detail": "The original ticket resolution is missing."}]
     gaps = []
-    if not resolution.get("topic") or resolution["topic"] == "unknown":
+    missing_application = not resolution.get("topic") or resolution["topic"] == "unknown"
+    missing_applicability = "applicability" in resolution and not resolution["applicability"].strip()
+    if missing_application or missing_applicability:
         gaps.append({
             "code": "scope", "label": "Application and scope",
-            "detail": "Record the application and which support request the fix applies to.",
+            "detail": (
+                "Record the application and which support requests the fix applies to." if missing_application
+                else "Record which support requests the fix applies to."
+            ),
         })
     if not has_procedure(resolution.get("steps", "")):
         gaps.append({

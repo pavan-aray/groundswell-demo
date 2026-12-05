@@ -157,6 +157,7 @@ async function resolvePlaceholder(browser, question, scope, steps, h) {
   await browser.fillSelector(`${form} [name="steps"]`, steps);
   await browser.fillSelector(`${form} [name="kind"]`, 'reusable');
   await browser.fillSelector(`${form} [name="topic"]`, scope);
+  await browser.fillSelector(`${form} [name="applicability"]`, `Fictional employee help with ${scope}.`);
   const resolved = await clickPost(browser, 'jira-resolve', '/api/jira/resolve', `${scope} placeholder resolution`, h);
   assert.equal(resolved.ticket.status, 'resolved');
   const flagged = await clickPost(browser, 'jira-flag', '/api/jira/flag', `${scope} reviewer flag`, h);
@@ -189,7 +190,7 @@ export async function reviewer(browser, { app, directory }, h) {
   await h.selectProposal(browser, inform.key);
   await h.contains(browser, inform.reviewer);
   assert.ok(await browser.text('proposal-blockers'));
-  assert.equal(await browser.text('proposal-publish'), '');
+  assert.ok(await browser.evaluate(`document.querySelector('[data-testid="proposal-publish"]')?.disabled ?? true`));
   for (const proposal of [iac, inform]) {
     await assert.rejects(request(app.base, '/api/review/approve', {id: proposal.id}), /409/);
   }

@@ -133,7 +133,7 @@ function displayedAnswer() {
 function renderModelStatus() {
   const dot = document.querySelector("#model-dot");
   const label = document.querySelector("#model-label");
-  const answer = displayedAnswer() ?? recentAnswer;
+  const answer = displayedAnswer();
   if (!model) {
     dot.className = "status-dot pending";
     label.textContent = "Model diagnostics";
@@ -187,7 +187,9 @@ function isClockAnswer(answer) {
 }
 
 function modelDialogContent() {
-  const answer = selectedDiagnostic?.answer ?? displayedAnswer() ?? recentAnswer;
+  const currentView = route().view;
+  const answer = selectedDiagnostic?.answer ?? displayedAnswer() ??
+    (["jira", "slack"].includes(currentView) ? undefined : recentAnswer);
   const attempts = selectedDiagnostic?.attempts ?? [];
   return `<h2 id="modal-title">${selectedDiagnostic ? `Request diagnostics · ${esc(selectedDiagnostic.key)}` : "Model diagnostics"}</h2>
     <p class="small">${model ? esc(model.detail) : "Checking the local Ollama connection…"}</p>
@@ -198,6 +200,7 @@ function modelDialogContent() {
       <dt>Request handling</dt><dd data-testid="diagnostic-handling">${esc(requestHandling(answer))}</dd>
       ${answer.recognition ? `<dt>Recognition</dt><dd>${esc(answer.recognition === "direct" ? "Direct" : "Local Qwen")}</dd>` : ""}
       ${answer.match_status ? `<dt>Knowledge lookup</dt><dd data-testid="diagnostic-match-status">${esc(matchStatuses[answer.match_status] || answer.match_status)}</dd>` : ""}
+      ${answer.consulted_at ? `<dt>Consulted</dt><dd>${answer.consulted_by ? `${esc(answer.consulted_by)} · ` : ""}${timestamp(answer.consulted_at, true)}</dd>` : ""}
       ${answer.request_id ? `<dt>Request ID</dt><dd class="source-value">${esc(answer.request_id)}</dd>` : ""}
       ${answer.application ? `<dt>App or service</dt><dd>${esc(answer.application)}</dd>` : ""}
       ${answer.intent ? `<dt>Intent</dt><dd>${esc(answer.intent)}</dd>` : ""}
@@ -261,7 +264,8 @@ function renderSlack() {
       <div>
         <div class="byline"><strong>${esc(author)}</strong>${dottie ? pill("Employee-visible", "green") : ""}${clock ? pill("Local device clock", "blue") : ""}${timestamp(item.at)}</div>
         ${copy(item.text)}${citation(answer?.article)}
-        ${answer?.routing?.contact ? supportContact(answer.routing, true, answer.request_type) : ""}
+        ${routingMetadata(answer?.routing, "slack")}
+        ${supportContact(answer?.routing, true, answer?.request_type)}
         ${ticket ? `<div class="callout ticket-handoff" data-testid="slack-ticket"><strong>IT help requested</strong><p class="small">Local ticket <a href="${href("jira", ticket.key)}">${esc(ticket.key)}</a> · ${esc(ticket.owner)}</p></div>` : ""}
         ${helpAction || retry || diagnostics ? `<div class="actions spaced">${helpAction}${retry}${diagnostics}</div>` : ""}
         ${answer?.kind === "unavailable" && answer.reason ? `<p class="small spaced">${esc(answer.reason)}</p>` : ""}
@@ -288,7 +292,7 @@ function renderSlack() {
 }
 
 function canOfferHelp(answer) {
-  return answer && ["handoff", "clarify", "unavailable"].includes(answer.kind);
+  return answer && (answer.handoff_available === true || ["handoff", "clarify", "unavailable"].includes(answer.kind));
 }
 
 function supportContact(routing, compact = false, requestType = "") {
@@ -296,13 +300,21 @@ function supportContact(routing, compact = false, requestType = "") {
   if (!contact) return "";
   const access = /\b(access|provisioning)\b/i.test(requestType || routing.rule?.request_type || "");
   const showAddress = contact.address && !(compact && access && /support/i.test(contact.purpose || ""));
-  if (!showAddress && !contact.provisioning_owner_missing) return "";
+  const missingOwner = access && contact.provisioning_owner_missing;
+  if (!showAddress && !missingOwner) return "";
   return `<div class="callout support-contact spaced" data-testid="${compact ? "slack-support-contact" : "jira-support-contact"}">
     <h4>${showAddress ? "Support contact" : "Access routing"}</h4>
     ${showAddress ? `<p class="source-value"><strong>${esc(contact.address)}</strong></p>` : ""}
     ${showAddress && contact.purpose ? copy(contact.purpose) : ""}
-    ${contact.provisioning_owner_missing ? '<p class="small spaced">The guide has no provisioning owner for this request.</p>' : ""}
-    ${compact && routing.source_label ? `<p class="small spaced" data-testid="slack-route-source">${esc(routing.source_label)}${routing.rule?.row ? ` · Guide row ${esc(routing.rule.row)}` : ""}</p>` : ""}
+    ${missingOwner ? '<p class="small spaced">The guide has no provisioning owner for this request.</p>' : ""}
+  </div>`;
+}
+
+function routingMetadata(routing, area) {
+  if (!routing?.source_label) return "";
+  const row = routing.rule?.row;
+  return `<div class="routing-meta small" data-testid="${area}-route-source">
+    <strong>Routing source</strong> <span>${esc(routing.source_label)}${row ? ` · ${routing.source === "sheet" ? "Sheet" : "Guide"} row ${esc(row)}` : ""}</span>
   </div>`;
 }
 
@@ -313,17 +325,37 @@ function ticketList(tickets, empty) {
 
 function resolutionFields(resolution = {}, evidence = false) {
   const attr = name => evidence ? test(`jira-evidence-${name}`) : "";
-  const topic = resolution.application || (resolution.topic !== "unknown" ? resolution.topic : "") || "";
+  const topic = resolution.application || (resolution.topic === "groundswell_access" ? "Groundswell" : resolution.topic !== "unknown" ? resolution.topic : "") || "";
   return `
-    <label>Instructions or fix<textarea name="steps" required maxlength="4000"${attr("steps")}>
+    <div class="field-group">
+      <label>App or service<input name="topic" maxlength="120"${test(evidence ? "jira-evidence-topic" : "resolution-topic")} value="${esc(topic)}" placeholder="For example, Claude"></label>
+      <label>Resolution type<select name="kind"${attr("kind")}>${Object.entries(categories).map(([value, label]) => `<option value="${value}"${resolution.kind === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>
+    </div>
+    <label>Request applicability<textarea name="applicability" maxlength="1000"${test(evidence ? "jira-evidence-applicability" : "resolution-applicability")} placeholder="Who can use this fix, and for what request?">
+${esc(resolution.applicability)}</textarea></label>
+    <label>Verified steps or fix<textarea name="steps" required maxlength="4000"${attr("steps")}>
 ${esc(resolution.steps)}</textarea></label>
     <label>Employee confirmation<textarea name="confirmation" maxlength="4000" placeholder="What did the employee confirm?"${attr("confirmation")}>
 ${esc(resolution.confirmation)}</textarea></label>
-    <div class="field-group">
-      <label>Resolution type<select name="kind"${attr("kind")}>${Object.entries(categories).map(([value, label]) => `<option value="${value}"${resolution.kind === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>
-      <label>App or service<input name="topic" maxlength="120"${test(evidence ? "jira-evidence-topic" : "resolution-topic")} value="${esc(topic)}" placeholder="Use the app name, or leave blank for automatic detection"></label>
-    </div>
     <label>Article title<input name="title" maxlength="180"${test(evidence ? "jira-evidence-title" : "resolution-title")} value="${esc(resolution.title)}" placeholder="Optional. Leave blank to use a title based on the resolution."></label>`;
+}
+
+const evidenceHref = key => href("jira", key, "evidence");
+
+function analystEvidenceQueue(tickets) {
+  const requested = tickets.filter(ticket => ticket.linked_proposal && awaitsAnalyst(ticket.linked_proposal));
+  const entries = requested.map(ticket => {
+    const item = ticket.linked_proposal;
+    const gaps = item.evidence_gaps?.map(gap => gap.label).filter(Boolean).join(", ");
+    return `<a class="list-item" href="${evidenceHref(ticket.key)}" data-testid="jira-evidence-ticket" aria-current="${ticket.key === currentTicket && route().revision === "evidence" && !creatingTicket}">
+      <strong>${esc(ticket.key)} · ${esc(clamped(ticket.title, 62))}</strong>
+      <small>${esc(item.key)} · ${esc(proposalLabel(item))}</small>
+      ${gaps ? `<small>${esc(gaps)}</small>` : ""}
+    </a>`;
+  }).join("");
+  return `<h3>Evidence requests</h3><div class="list-items" data-testid="jira-evidence-queue">
+    ${entries || '<p class="list-empty">No resolutions waiting for evidence.</p>'}
+  </div>`;
 }
 
 function analystEvidence(ticket) {
@@ -331,18 +363,21 @@ function analystEvidence(ticket) {
   if (!link) return "";
   const item = state.proposals.find(proposal => proposal.id === link.id) ?? link;
   const waiting = awaitsAnalyst(item);
-  const lastRequest = item.review_history?.findLast(entry => ["request_evidence", "return_to_analyst"].includes(entry.action) ||
-    /evidence requested|requested evidence|returned to analyst/i.test(entry.action || ""));
-  return `<div class="content" data-testid="jira-evidence">
-    <div class="detail-head"><div><h4 class="section-title">Knowledge review</h4>
-      <p>Proposal <a href="${href("knowledge", link.id)}">${esc(link.key)}</a> · Reviewer ${esc(link.reviewer || state.actors.reviewer)}</p></div>
+  const blocked = item.review_status === "awaiting_review" && Boolean(item.evidence_gaps?.length);
+  const editable = waiting || (route().revision === "evidence" && blocked);
+  const lastRequest = link.evidence_request ?? (waiting ? item.review_history?.findLast(entry =>
+    ["request_evidence", "return_to_analyst"].includes(entry.action) ||
+    /evidence requested|requested evidence|returned to analyst/i.test(entry.action || "")) : undefined);
+  return `<div class="content analyst-evidence" id="ticket-evidence" data-testid="jira-evidence">
+    <div class="detail-head"><div><h4 class="section-title">${editable ? "Add missing evidence" : "Knowledge review"}</h4>
+      <p>Proposal <a href="${href("knowledge", link.id)}">${esc(link.key)}</a> · Reviewer ${esc(link.reviewer || state.actors.reviewer)}${editable ? ` · Analyst ${esc(state.actors.analyst)}` : ""}</p></div>
       ${pill(proposalLabel(item), waiting ? "amber" : "blue")}</div>
     ${lastRequest?.detail ? `<div class="callout warning"><h4>Reviewer note</h4>${copy(lastRequest.detail)}
       <p class="small spaced">${esc(lastRequest.by || lastRequest.actor)} · ${timestamp(lastRequest.at, true)}</p></div>` : ""}
-    ${waiting ? `${gapList(item.evidence_gaps, "jira-evidence-gaps")}
+    ${editable ? `${gapList(item.evidence_gaps, "jira-evidence-gaps")}
       <form class="fields spaced" data-form="jira-resubmit" data-proposal="${esc(link.id)}">
         ${resolutionFields(ticket.resolution ?? {}, true)}
-        <div class="actions"><button class="button primary" type="submit" data-testid="jira-evidence-submit">Save evidence and resubmit</button></div>
+        <div class="actions"><button class="button primary" type="submit" data-testid="jira-evidence-submit">Save and resubmit</button></div>
       </form>` : ""}
   </div>`;
 }
@@ -351,35 +386,50 @@ function jiraDetails(ticket) {
   const {owner, status, suggestion, origin} = ticket;
   const isResolved = status === "resolved";
   const dottieOwned = owner === "Dottie" && !isResolved;
-  const canAsk = origin === "jira" && dottieOwned;
+  const intake = owner === "Jira Intake" && !isResolved;
+  const canAsk = origin === "jira" && !isResolved;
   const active = state.proposals.some(item => item.key === suggestion?.article?.key && item.active_revision === suggestion?.article?.revision);
   const alreadySent = ticket.replies.some(reply =>
-    reply.text === suggestion?.text && String(reply.article?.revision ?? "") === String(suggestion?.article?.revision ?? ""));
+    reply.source !== "jira" && reply.text === suggestion?.text && String(reply.article?.revision ?? "") === String(suggestion?.article?.revision ?? ""));
   const assignment = ticket.routing;
+  const handedOff = assignment || origin === "slack" ||
+    ticket.history.some(event => ["Jira Intake", "Dottie"].includes(event.from) && !["Jira Intake", "Dottie"].includes(event.to));
   const handoffOwner = assignment?.owner || state.routing.owner || "Demo Service Desk";
-  const assign = dottieOwned ? button(assignment ? `Assign to ${handoffOwner}` : "Assign for human review", "jira-assign", "primary", "jira-assign") : "";
-  const ask = canAsk ? button(suggestion?.kind === "unavailable" ? "Retry" : suggestion ? "Get new suggestion" : "Get private suggestion", "jira-ask", suggestion ? "" : "primary", "jira-ask") : "";
-  const send = origin === "jira" && !isResolved && suggestion?.kind === "article" && active && !alreadySent ? button("Send reply to employee", "jira-send", "primary", "jira-send-reply") : "";
+  const assign = intake || dottieOwned ? button(assignment?.owner ? `Assign to ${handoffOwner}` : "Route using guide", "jira-assign", "", "jira-assign") : "";
+  const useDottie = canAsk && !suggestion ? button("Use Dottie", "jira-ask", "primary", "jira-use-dottie") : "";
+  const askAgain = canAsk && suggestion ? button(suggestion.kind === "unavailable" ? "Retry" : "Use Dottie again", "jira-ask", "", "jira-ask") : "";
+  const sendable = suggestion?.kind === "guide" || (suggestion?.kind === "article" && active);
+  const send = canAsk && sendable && !alreadySent ? button("Send reply to employee", "jira-send", "primary", "jira-send-reply") : "";
+  const progress = '<p class="small jira-dottie-progress" role="status" data-testid="jira-dottie-progress" hidden>Getting a private suggestion from Dottie…</p>';
+  const baseline = ticket.jira_response ? `<div class="callout jira-baseline" data-testid="jira-agent-simulated">
+      <h4>Jira agent response · simulated</h4>
+      ${copy(ticket.jira_response.text)}
+      ${ticket.jira_response.at ? `<p class="small spaced">${timestamp(ticket.jira_response.at, true)}</p>` : ""}
+      ${useDottie ? `<div class="actions">${useDottie}</div>${progress}` : ""}
+    </div>` : "";
   const privateBox = suggestion && origin !== "slack" ? `<div class="callout private" data-testid="jira-suggestion" data-answer-kind="${esc(suggestion.kind)}" data-model-status="${esc(suggestion.model_status)}" data-match-status="${esc(suggestion.match_status)}">
-      <div class="suggestion-heading"><h4>Private analyst suggestion</h4>${button("Request diagnostics", "jira-diagnostics", "slim", "jira-diagnostics")}</div>
+      <div class="suggestion-heading"><h4>Dottie suggestion · private</h4>${button("Request diagnostics", "jira-diagnostics", "slim", "jira-diagnostics")}</div>
       <div class="pills suggestion-status">${pill(modelStatus(suggestion), suggestion.kind === "unavailable" ? "red" : "purple")}${suggestion.match_status && suggestion.match_status !== "not_attempted" ? pill(matchStatuses[suggestion.match_status] || suggestion.match_status, suggestion.article ? "green" : "amber") : ""}</div>
       ${copy(suggestion.text)}
       ${citation(suggestion.article)}
+      ${routingMetadata(suggestion.routing, "jira-suggestion")}
       ${suggestion.kind === "article" && !active ? '<p class="small spaced">This revision has changed. Get a new suggestion before sending.</p>' : ""}
       ${suggestion.kind === "unavailable" && suggestion.reason ? `<p class="small spaced">${esc(suggestion.reason)}</p>` : ""}
-      <div class="actions">${send}${ask}</div>
-    </div>` : origin === "slack" ? '<p class="small">Employee updates for this request stay in the original Slack thread.</p>' : `<div class="callout private"><h4>Private analyst suggestion</h4><p class="small">No suggestion on this request yet.</p>${ask ? `<div class="actions">${ask}</div>` : ""}</div>`;
+      ${suggestion.consulted_at ? `<p class="small spaced">Requested by ${esc(suggestion.consulted_by || state.actors.analyst)} · ${timestamp(suggestion.consulted_at, true)}</p>` : ""}
+      ${send || askAgain ? `<div class="actions">${send}${askAgain}</div>${progress}` : ""}
+    </div>` : origin === "slack" ? '<p class="small">Employee updates for this request stay in the original Slack thread.</p>' : !baseline && useDottie ? `<div class="actions">${useDottie}</div>${progress}` : "";
   const sentBox = ticket.replies.length ? ticket.replies.map(reply => `<div class="callout sent" data-testid="jira-employee-reply">
       <h4>Reply sent to employee</h4>${copy(reply.text)}${citation(reply.article)}<p class="small spaced">${timestamp(reply.at, true)}</p>
     </div>`).join("") : `<p class="small" data-testid="jira-no-reply">No Jira reply sent to the employee.</p>`;
   const attempted = Array.isArray(ticket.attempted_steps) ? ticket.attempted_steps.join("\n") : ticket.attempted_steps;
   const details = `<dl class="evidence">
     <dt>Question</dt><dd class="copy">${esc(ticket.question)}</dd>
+    ${ticket.request_context_text ? `<dt>Request context</dt><dd class="copy" data-testid="jira-request-context">${esc(ticket.request_context_text)}</dd>` : ""}
     ${ticket.latest_question && ticket.latest_question !== ticket.question ? `<dt>Latest Slack message</dt><dd class="copy" data-testid="jira-latest-question">${esc(ticket.latest_question)}</dd>` : ""}
     <dt>Requested by</dt><dd>${esc(ticket.requester)}</dd>
-    <dt>Owner</dt><dd><span data-testid="jira-owner">${esc(owner)}</span>${!assignment && owner === state.routing.owner ? `<p class="small">${esc(state.routing.detail)}</p>` : ""}</dd>
+    <dt>Owner</dt><dd><span data-testid="jira-owner">${esc(owner)}</span>${!assignment && owner === state.routing.owner ? '<p class="small">Simulated owner in this replay</p>' : ""}</dd>
     ${attempted ? `<dt>Attempted steps</dt><dd class="copy" data-testid="jira-attempted">${esc(attempted)}</dd>` : ""}
-    ${ticket.reason ? `<dt>Handoff reason</dt><dd class="copy" data-testid="jira-handoff-reason">${esc(ticket.reason)}</dd>` : ""}
+    ${ticket.reason ? `<dt>${handedOff ? "Handoff reason" : "Intake status"}</dt><dd class="copy" data-testid="jira-handoff-reason">${esc(ticket.reason)}</dd>` : ""}
     ${ticket.reference_article ? `<dt>Referenced article</dt><dd>${citation(ticket.reference_article)}</dd>` : ""}
   </dl>`;
   const routing = assignment ? `<div class="callout" data-testid="jira-routing">
@@ -393,7 +443,7 @@ function jiraDetails(ticket) {
     </dl>
     ${supportContact(assignment)}
     ${assign ? `<div class="actions">${assign}</div>` : ""}
-  </div>` : assign ? `<div class="actions">${assign}</div><p class="small">${esc(state.routing.detail)}</p>` : "";
+  </div>` : assign ? `<div class="actions">${assign}</div>` : "";
   const earlierMessages = (ticket.slack_context ?? []).slice(1, -1);
   const context = earlierMessages.length ? `<details class="content"><summary>Earlier Slack messages</summary><ul class="clean-list spaced">${earlierMessages.map(text => `<li class="event">${copy(text)}</li>`).join("")}</ul></details>` : "";
   const history = `<div class="content"><h4 class="section-title">Assignment history</h4>
@@ -405,13 +455,14 @@ function jiraDetails(ticket) {
     <dl class="evidence">
       ${ticket.resolution.title ? `<dt>Article title</dt><dd data-testid="jira-resolved-title">${esc(ticket.resolution.title)}</dd>` : ""}
       ${ticket.resolution.application || ticket.resolution.topic ? `<dt>Applies to</dt><dd>${esc(ticket.resolution.application || (ticket.resolution.topic === "groundswell_access" ? "Groundswell" : ticket.resolution.topic))}</dd>` : ""}
+      ${ticket.resolution.applicability ? `<dt>Request applicability</dt><dd class="copy">${esc(ticket.resolution.applicability)}</dd>` : ""}
       <dt>Instructions or fix</dt><dd class="copy">${esc(ticket.resolution.steps)}</dd>
       <dt>Employee confirmation</dt><dd class="copy">${esc(ticket.resolution.confirmation || "Not recorded")}</dd>
       <dt>Recorded by</dt><dd>${esc(ticket.resolution.by)} · ${timestamp(ticket.resolution.at, true)}</dd>
     </dl>
     ${!ticket.flagged ? `<div class="actions spaced">${button("Flag resolution for Dottie", "jira-flag", "", "jira-flag")}</div>` : ""}
   </div>` : "";
-  const canResolve = !isResolved && !dottieOwned;
+  const canResolve = !isResolved && !dottieOwned && !intake;
   const resolution = canResolve ? `<details class="content" data-testid="jira-resolution">
     <summary>Document resolution</summary>
     <form class="fields spaced" data-form="jira-resolve">
@@ -421,28 +472,32 @@ function jiraDetails(ticket) {
   </details>` : "";
   return `<div class="content">
     <div class="detail-head"><div><p>${esc(ticket.key)} · ${origin === "slack" ? "Slack handoff" : "Jira or email request"}</p><h3>${esc(ticket.title)}</h3></div>
-      <div class="pills">${pill(isResolved ? "Resolved" : dottieOwned ? "Assigned to Dottie" : "Human queue", isResolved ? "green" : dottieOwned ? "blue" : "amber")}</div></div>
+      <div class="pills">${pill(isResolved ? "Resolved" : dottieOwned ? "Assigned to Dottie" : intake ? "Jira intake" : "Human queue", isResolved ? "green" : dottieOwned || intake ? "blue" : "amber")}</div></div>
       ${details}
   </div>
-  <div class="content replies">${privateBox}${routing}${sentBox}</div>
-  ${analystEvidence(ticket)}${context}${history}${notes}${documented}${resolution}`;
+  ${route().revision === "evidence" ? analystEvidence(ticket) : ""}
+  <div class="content replies">${baseline}${privateBox}${routing}${sentBox}</div>
+  ${route().revision !== "evidence" ? analystEvidence(ticket) : ""}${context}${history}${notes}${documented}${resolution}`;
 }
 
 function renderJira() {
   const ordered = state.tickets;
   const current = state.tickets.find(ticket => ticket.key === currentTicket) ?? ordered[0];
   currentTicket = current?.key;
-  const newForm = `<div class="content"><div class="detail-head"><div><h3>New Jira request</h3><p>Creates a local ticket assigned to Dottie.</p></div></div>
+  const newForm = `<div class="content"><div class="detail-head"><div><h3>New Jira request</h3><p>Creates a local ticket with a simulated Jira response.</p></div></div>
     <form class="fields" data-form="jira-create">
       <label>Employee question<textarea name="text" data-testid="jira-input" maxlength="4000" required placeholder="What does the employee need help with?"></textarea></label>
+      <label>Request context <span class="small">(optional)</span><textarea name="context" data-testid="jira-context" maxlength="4000" placeholder="Anything that helps clarify the request"></textarea></label>
       <div class="actions"><button class="button primary" type="submit" data-testid="jira-create">Create ticket</button>${button("Cancel", "jira-cancel")}</div>
     </form></div>`;
   return `<section class="surface">
     ${workspaceHeader("jira", `Analyst view · ${esc(state.actors.analyst)}`, button("New Jira request", "jira-new", "primary", "jira-new"))}
     <div class="workspace-layout">
       <aside class="workspace-list">
+        ${analystEvidenceQueue(ordered)}
+        <h3>Jira intake</h3>${ticketList(ordered.filter(ticket => ticket.owner === "Jira Intake" && ticket.status === "open"), "No open intake tickets.")}
         <h3>Assigned to Dottie</h3>${ticketList(ordered.filter(ticket => ticket.owner === "Dottie" && ticket.status === "open"), "No open tickets assigned to Dottie.")}
-        <h3>Human queue</h3>${ticketList(ordered.filter(ticket => ticket.owner !== "Dottie" && ticket.status === "open"), "No open human tickets.")}
+        <h3>Human queue</h3>${ticketList(ordered.filter(ticket => !["Dottie", "Jira Intake"].includes(ticket.owner) && ticket.status === "open"), "No open human tickets.")}
         <h3>Resolved</h3>${ticketList(ordered.filter(ticket => ticket.status === "resolved"), "No resolved tickets.")}
       </aside>
       <div class="workspace-detail">${creatingTicket ? newForm : current ? jiraDetails(current) : '<div class="content"><p class="small">Create a request to test Dottie in Jira.</p></div>'}</div>
@@ -505,14 +560,29 @@ function proposalDetails(item, linkedRevision) {
   const isEditing = editingProposal === item.id;
   const waiting = awaitsAnalyst(item);
   const canReview = !revision && Boolean(item.draft) && !waiting;
-  const canPublish = canReview && item.publishable !== false && !item.evidence_gaps?.length;
   const evidenceFormOpen = requestingEvidence?.id === item.id;
+  const canPublish = canReview && item.publishable !== false && !item.evidence_gaps?.length && !isEditing && !evidenceFormOpen;
+  const blockers = item.evidence_gaps?.map(gap => gap.label).filter(Boolean).join(", ");
+  const sourceBlockers = item.evidence_gaps?.some(gap => !["source", "draft_steps"].includes(gap.code));
+  const canAddEvidence = source?.linked_proposal?.id === item.id &&
+    !revision && !isEditing && !evidenceFormOpen && (sourceBlockers || waiting);
+  const approvalReason = isEditing ? "Save the draft before publishing."
+    : evidenceFormOpen ? "Finish the evidence request before publishing."
+      : revision ? "Open the current draft to approve it."
+        : waiting ? `Waiting for the analyst to resubmit evidence.${blockers ? ` Needed: ${blockers}.` : ""}`
+          : blockers ? `Approval needs: ${blockers}.` : "The source evidence has to meet the approval requirements.";
+  const approval = item.draft ? `<div class="approval-controls">
+    <div class="actions">
+      ${button("Approve and publish", "proposal-publish", "primary", "proposal-publish", canPublish ? "" : 'disabled aria-describedby="proposal-approval-reason"')}
+      ${canAddEvidence ? `<a class="button" href="${evidenceHref(source.key)}" data-testid="proposal-add-evidence">Add missing evidence</a>` : ""}
+    </div>
+    ${!canPublish ? `<p id="proposal-approval-reason" class="small" data-testid="proposal-approval-reason">${esc(approvalReason)}</p>` : ""}
+  </div>` : "";
   const actions = isEditing || evidenceFormOpen ? "" : [
     !revision && !waiting && item.status !== "retired" ? button(item.draft ? "Edit" : "Edit as draft", "proposal-edit", "", "proposal-edit") : "",
     canReview ? button("Request evidence", "proposal-request-evidence", canPublish ? "" : "primary", "proposal-request-evidence") : "",
     canReview ? button("Return to analyst", "proposal-return", "", "proposal-return") : "",
     canReview ? button("Reject", "proposal-reject", "danger", "proposal-reject") : "",
-    canPublish ? button("Approve and publish", "proposal-publish", "primary", "proposal-publish") : "",
     item.active_revision ? button("Retire article", "article-retire", "danger", "article-retire") : ""
   ].join("");
   const evidenceAction = requestingEvidence?.action === "return_to_analyst" ? "Return to analyst" : "Request evidence";
@@ -535,8 +605,7 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
     : waiting ? "The assigned analyst can add evidence and resubmit on the source ticket."
       : item.status === "retired" ? "Fresh requests no longer use this article."
         : item.status === "rejected" ? "This draft was rejected."
-          : item.draft && !canPublish && !revision ? "Publishing is blocked until the source evidence meets the requirements."
-            : item.draft ? "Dottie can use these instructions after approval." : "";
+          : item.draft && canPublish ? "Dottie can use these instructions after approval." : "";
   const revisionList = item.revisions.length ? `<ul class="clean-list">${[...item.revisions].reverse().map(entry =>
     `<li class="event"><strong><a href="${href("knowledge", item.key, entry.number)}">Revision ${esc(entry.number)}</a></strong> ${entry.number === item.active_revision ? pill("Active", "green") : entry.retired_at ? pill("Retired") : entry.superseded_at ? pill("Superseded") : ""}<p class="small">Approved by ${esc(entry.approved_by)} · ${timestamp(entry.approved_at, true)}${entry.retired_at ? ` · retired ${timestamp(entry.retired_at, true)}` : ""}</p></li>`).join("")}</ul>` : '<p class="small">No approved revisions.</p>';
   const decisionList = decisions.length ? `<div class="content" data-testid="proposal-decisions"><h4 class="section-title">Edits and decisions</h4><ul class="clean-list">
@@ -556,6 +625,7 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
       <section class="evidence-card">
         <h4>${revision ? `Reviewed instructions · revision ${esc(revision.number)}` : item.draft ? "Proposed instructions" : item.status === "rejected" ? "Rejected instructions" : "Reviewed instructions"}</h4>
         ${isEditing ? form : `<div data-testid="proposal-preview">${copy(visible.steps)}</div>`}
+        ${approval}
         ${actions ? `<div class="actions spaced">${actions}</div>` : ""}
         ${evidenceForm}
       </section>
@@ -565,9 +635,11 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
         ${source ? `<p><strong>Source request</strong></p>${copy(source.question)}` : ""}
         <p><strong>Employee confirmation</strong></p>${copy(item.confirmation || "Confirmation not recorded.")}
         <p><strong>Applicability</strong></p>${copy(visible.applicability || item.applicability)}
+        ${source?.resolution && Object.hasOwn(source.resolution, "applicability") && source.resolution.applicability !== visible.applicability
+          ? `<p><strong>Source request applicability</strong></p>${copy(source.resolution.applicability || "Applicability not recorded.")}` : ""}
         ${application ? `<p><strong>App or service</strong></p>${copy(application)}` : ""}
         ${searchTerms.length ? `<p><strong>Search terms</strong></p>${copy(searchTerms.join(", "))}` : ""}
-        <p><strong>Reason for review</strong></p>${copy(item.reason || routeNote)}
+        <p><strong>Reason for review at discovery</strong></p>${copy(item.reason || routeNote)}
         ${gapList(item.evidence_gaps, "proposal-blockers")}
         ${item.kind === "article_miss" && item.reference_article ? citation(item.reference_article) : ""}
       </section>
@@ -768,7 +840,7 @@ function render() {
 }
 
 function renderRoute() {
-  const {view, id} = route();
+  const {view, id, revision} = route();
   if (view === "slack" && id) currentThread = id;
   if (view === "jira") {
     if (id) currentTicket = id;
@@ -781,11 +853,19 @@ function renderRoute() {
   }
   setNotice();
   render();
+  if (view === "jira" && revision === "evidence") focusAnalystEvidence();
   if (view === "sources") void loadSources();
 }
 
-function navigate(view, id, {replace = false} = {}) {
-  const hash = href(view, id);
+function focusAnalystEvidence() {
+  const panel = workspace.querySelector("#ticket-evidence");
+  const target = panel?.querySelector("form input, form textarea, form select") ?? panel?.querySelector("a");
+  panel?.scrollIntoView({block: "start"});
+  target?.focus({preventScroll: true});
+}
+
+function navigate(view, id, {replace = false, section = ""} = {}) {
+  const hash = href(view, id, section);
   if (location.hash !== hash || replace) history[replace ? "replaceState" : "pushState"](null, "", hash);
   if (view === "slack") currentThread = id;
   if (view === "jira") currentTicket = id;
@@ -862,6 +942,36 @@ function rememberAnswer(answer) {
   if (answer.model_status !== "not_needed") void checkModel();
 }
 
+async function askDottie(element, key) {
+  const eventId = element.dataset.eventId || crypto.randomUUID();
+  element.dataset.eventId = eventId;
+  element.disabled = true;
+  const progress = workspace.querySelector('[data-testid="jira-dottie-progress"]');
+  if (progress) progress.hidden = false;
+  try {
+    let result = await api("jira/ask", {key, event_id: eventId});
+    if (result.pending) result = await awaitConsultation(key, result.ticket.model_requests?.length ?? 0);
+    delete element.dataset.eventId;
+    accept(result);
+    rememberAnswer(result.ticket.suggestion);
+  } finally {
+    element.disabled = false;
+    if (progress) progress.hidden = true;
+  }
+}
+
+async function awaitConsultation(key, earlierAttempts) {
+  const deadline = Date.now() + 310000;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const update = await api("state");
+    const ticket = update.tickets.find(item => item.key === key);
+    if (!ticket || ticket.status !== "open") throw new Error("The ticket changed while Dottie was reading it.");
+    if (ticket.model_requests?.length > earlierAttempts) return {state: update, ticket};
+  }
+  throw new Error("The Dottie consultation did not finish. Retry on this ticket.");
+}
+
 function handleAction(action, element) {
   if (action === "model-open") return showDialog("model");
   if (action === "slack-diagnostics") {
@@ -930,16 +1040,13 @@ function handleAction(action, element) {
       workspace.querySelector('[data-testid="jira-new"]').focus();
       break;
     case "jira-ask":
-      return perform(async () => {
-        const result = accept(await api("jira/ask", {key: currentTicket}));
-        rememberAnswer(result.ticket.suggestion);
-      }, {pending: "Dottie is reading the Jira request…"});
+      return perform(() => askDottie(element, currentTicket), {pending: "Dottie is reading the Jira request…"});
     case "jira-assign":
       return perform(async () => accept(await api("jira/assign", {key: currentTicket})), {
         success: result => `${result.ticket.key} is now assigned to ${result.ticket.owner}.`
       });
     case "jira-send":
-      return perform(async () => accept(await api("jira/send", {key: currentTicket})), {
+      return perform(async () => accept(await api("jira/send", {key: currentTicket, source: "dottie"})), {
         success: "Reply sent to the employee in the local demo."
       });
     case "jira-flag":
@@ -1022,12 +1129,12 @@ function handleForm(form) {
       }, {pending: "Dottie is reading the Slack message…", focus: '[data-testid="slack-input"]'});
     case "jira-create":
       return perform(async () => {
-        const result = accept(await api("jira/create", {...values, event_id: eventId(form, values.text)}));
+        const requestIdentity = JSON.stringify([values.text, values.context]);
+        const result = accept(await api("jira/create", {...values, event_id: eventId(form, requestIdentity)}));
         creatingTicket = false;
         currentTicket = result.ticket.key;
         if (route().view === "jira") navigate("jira", result.ticket.key);
-        rememberAnswer(result.ticket.suggestion);
-      }, {pending: "Creating the local ticket and asking Dottie for a private suggestion…"});
+      }, {pending: "Creating the local Jira ticket…"});
     case "jira-resolve":
       return perform(async () => accept(await api("jira/resolve", {...values, key: currentTicket})), {
         success: "Resolution recorded on the local ticket."

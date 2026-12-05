@@ -9,14 +9,23 @@ APPLICATIONS = {
     GROUNDSWELL: ("Groundswell", "employee donation matching", "matching gifts"),
     "claude": ("Claude", "Claude AI", "Anthropic Claude"),
     "aam": ("AAM", "Media Intelligence Center"),
-    "iac": ("IAC", "IAC Support"),
 }
 GIVING = re.compile(r"\b(?:donat\w*|charit\w*|giving|gift\w*|non[ -]?profit\w*)\b", re.I)
 MATCH = re.compile(r"\b(?:match\w*|contribut\w*|employer|portal|app)\b", re.I)
 APPROVAL = re.compile(r"\b(?:manager|supervisor)\b.{0,90}\bapprov\w*|\bapprov\w*.{0,90}\b(?:manager|supervisor)\b", re.I | re.S)
 ACCESS_REQUEST = re.compile(r"\b(?:need|request|grant|get|obtain|enable|provide|require)\b.{0,60}\baccess\b|\baccess\s+request\b", re.I)
 FAILED_STEP = re.compile(r"\b(?:don['’]?t see|can['’]?t see|not showing|access denied|error|fails? to|won['’]?t open)\b", re.I)
-SUPPORT_REQUEST = re.compile(r"\b(?:support|troubleshoot\w*|technical help)\b", re.I)
+SUPPORT_REQUEST = re.compile(r"\b(?:support|troubleshoot\w*|technical help|help (?:using|with))\b", re.I)
+CONTACT_QUERY = re.compile(
+    r"\b(?:who|whom|how|what|which)\b.{0,100}\b(?:contact|reach out to|ask)\b"
+    r"|\b(?:contact (?:details|information)|need a contact)\b",
+    re.I,
+)
+INFORMATION_QUERY = re.compile(
+    r"\b(?:tell me .*about|what (?:do you know|can you tell me) about|"
+    r"(?:all|more|general) information (?:on|about|for))\b",
+    re.I,
+)
 
 
 def normalized(text):
@@ -87,13 +96,32 @@ def small_talk(text):
 def request_type(question, history, intent):
     if intent == "blocked" or FAILED_STEP.search(question):
         return "technical problem"
-    if intent == "access" or any(ACCESS_REQUEST.search(text) for text in (question, *history[-3:])):
+    if ACCESS_REQUEST.search(question):
         return "access request"
     if SUPPORT_REQUEST.search(question):
         return "technical problem"
+    if intent == "access":
+        return "access request"
     if intent == "directions":
         return "directions"
+    for earlier in reversed(history[-3:]):
+        previous = request_type(earlier, [], "")
+        if previous != "general inquiry":
+            return previous
     return "general inquiry"
+
+
+def guide_intent(question):
+    phrase = normalized(question)
+    if CONTACT_QUERY.search(phrase):
+        if "support" in phrase.split():
+            return "support_contact"
+        if "access" in phrase.split():
+            return "access_contact"
+        return "contact"
+    if INFORMATION_QUERY.search(phrase):
+        return "information"
+    return "unspecified"
 
 
 def ticket_title(question, application="", category=""):

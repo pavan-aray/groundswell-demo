@@ -50,6 +50,7 @@ def initial_state(now, next_run):
                 "confirmation": "I found it there and was able to open Groundswell. Thanks!",
                 "kind": "reusable",
                 "topic": topic,
+                "applicability": "Employees looking for the Groundswell donation-matching app in the company app catalog.",
                 "by": ACTORS["analyst"],
                 "at": "2026-11-25T16:18:00Z",
             },
