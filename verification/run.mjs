@@ -12,6 +12,7 @@ import { evidenceV4, jiraOptIn, routingV4 } from './v4.mjs';
 import { freshLearning } from './v5.mjs';
 import { jiraAutomationV6, slackEvidenceV6 } from './v6.mjs';
 import { reviewerOverrideV7 } from './v7.mjs';
+import { incompleteReview } from './incomplete-review.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const runDirectory = join(root, 'verification', 'runs', `workflow-${Date.now()}`);
@@ -346,7 +347,7 @@ async function runCase(name, test) {
   }
 }
 
-if (!requestedCases.length || requestedCases.some(name => name !== 'timeout')) {
+if (!requestedCases.length || requestedCases.some(name => !['timeout', 'incomplete-review'].includes(name))) {
   const tags = await request(ollamaUrl, '/api/tags');
   assert.ok(tags.models.some(model => (model.name || model.model) === 'qwen3:1.7b'), 'Qwen3 1.7B must be available');
 }
@@ -362,6 +363,7 @@ const workflows = {
   'v5-fresh': withHelpers(freshLearning),
   'v6-evidence': withHelpers(slackEvidenceV6), 'v6-automation': withHelpers(jiraAutomationV6),
   'v7-override': withHelpers(reviewerOverrideV7),
+  'incomplete-review': withHelpers(incompleteReview),
 };
 for (const caseName of requestedCases) assert.ok(Object.hasOwn(workflows, caseName), `Unknown verification case ${caseName}`);
 for (const [name, test] of Object.entries(workflows)) {

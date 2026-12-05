@@ -79,7 +79,10 @@ class Walkthroughs:
     def open(self, workspace_id, directory):
         from routing import SheetRouter
         source = self.rehearsal.router
-        route = SheetRouter(directory / "routing", enable_live=False, snapshot_dir=source.snapshot_dir) if source else None
+        route = SheetRouter(
+            directory / "routing", enable_live=False, snapshot_dir=source.snapshot_dir,
+            sheet_reference_dir=source.sheet_reference_dir,
+        ) if source else None
         demo = Demo(Store(directory / "demo.sqlite3", start_paused=True), self.rehearsal.dottie, route)
         self.active[workspace_id] = demo
         demo.start_background()

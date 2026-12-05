@@ -434,21 +434,19 @@ def answer_with_guide(data, classification, question, channel, decision):
     return answer
 
 
-def resolution_details(resolution):
+def resolution_review_reason(resolution, gaps):
     kind = resolution["kind"]
     if kind == "routing_only":
-        return "Guide routing", "The analyst recorded an assignment or contact without verified reusable steps."
+        return "The analyst recorded an assignment or contact without verified reusable steps."
     if kind == "permission":
-        return "Employee-specific access", "The analyst recorded a one-off permission grant."
+        return "The analyst recorded a one-off permission grant."
     if kind == "article_miss":
-        return "Search and wording review", "The analyst identified an existing article that failed to match the request."
-    if kind == "unconfirmed" or not resolution["confirmation"]:
-        return "Confirmation needed", "Employee success has not been recorded."
-    if resolution["topic"] == "unknown":
-        return "Scope needs review", "The analyst did not identify an application for this resolution."
-    label = application_name(resolution["topic"], resolution.get("application", ""))
-    return (resolution.get("applicability") or f"Employees seeking help with {label}.",
-            "The employee confirmed a reusable resolution.")
+        return "The analyst identified an existing article that failed to match the request."
+    if kind == "unconfirmed":
+        return "Employee success has not been recorded."
+    if gaps:
+        return "The analyst recorded reusable directions. Review the missing evidence."
+    return "The employee confirmed a reusable resolution."
 
 
 def find_or_create_proposal(data, ticket, trigger):
@@ -456,9 +454,11 @@ def find_or_create_proposal(data, ticket, trigger):
     for current in data["proposals"]:
         if current["source_key"] == ticket["key"] and current["resolution_id"] == resolution["id"]:
             return current, False
-    scope, reason = resolution_details(resolution)
+    gaps = evidence_gaps(resolution)
+    reason = resolution_review_reason(resolution, gaps)
+    applicability = resolution.get("applicability", "")
     if trigger in {"timer", "manual"}:
-        reason = "The review found a verified resolution on this ticket. " + reason
+        reason = "The review found this resolved ticket. " + reason
     else:
         reason = "An analyst flagged this resolution. " + reason
     key = next_key(data, "proposals", "KB")
@@ -468,10 +468,10 @@ def find_or_create_proposal(data, ticket, trigger):
         "id": key, "key": key, "source_key": ticket["key"], "resolution_id": resolution["id"],
         "title": title, "topic": resolution["topic"], "steps": resolution["steps"],
         "application": label, "search_terms": search_terms(resolution["topic"], label),
-        "confirmation": resolution["confirmation"], "applicability": scope, "reason": reason,
+        "confirmation": resolution["confirmation"], "applicability": applicability, "reason": reason,
         "kind": resolution["kind"], "trigger": trigger, "status": "draft",
-        "publishable": not evidence_gaps(resolution), "reference_article": ticket["reference_article"],
-        "draft": {"title": title, "steps": resolution["steps"], "applicability": scope},
+        "publishable": not gaps, "reference_article": ticket["reference_article"],
+        "draft": {"title": title, "steps": resolution["steps"], "applicability": applicability},
         "active_revision": None, "revisions": [],
         "reviewer": data["actors"]["reviewer"], "review_status": "awaiting_review",
         "review_history": [{
@@ -485,13 +485,25 @@ def find_or_create_proposal(data, ticket, trigger):
 
 
 def run_review(data, trigger):
-    result = {"trigger": trigger, "at": stamp(), "created": 0, "already_present": 0, "eligible": 0}
+    result = {
+        "trigger": trigger, "at": stamp(), "created": 0, "already_present": 0, "eligible": 0,
+        "inspected": 0, "needs_evidence": 0, "skipped_by_kind": {},
+    }
     for ticket in data["tickets"]:
-        if (ticket["status"] == "resolved" and ticket["resolution"]
-                and not is_shipped_fixture(ticket) and not evidence_gaps(ticket["resolution"])):
-            result["eligible"] += 1
-            _, created = find_or_create_proposal(data, ticket, trigger)
-            result["created" if created else "already_present"] += 1
+        resolution = ticket["resolution"]
+        if ticket["status"] != "resolved" or not resolution or is_shipped_fixture(ticket):
+            continue
+        result["inspected"] += 1
+        kind = resolution["kind"]
+        if kind != "reusable":
+            skipped = result["skipped_by_kind"]
+            skipped[kind] = skipped.get(kind, 0) + 1
+            continue
+        result["eligible"] += 1
+        proposal, created = find_or_create_proposal(data, ticket, trigger)
+        result["created" if created else "already_present"] += 1
+        if created and not proposal["publishable"]:
+            result["needs_evidence"] += 1
     schedule = data["schedule"]
     schedule["last_run"] = result
     if trigger == "timer":
@@ -1001,8 +1013,7 @@ class Demo:
             if active and active.get("topic", proposal["topic"]) not in {"unknown", resolution["topic"]}:
                 raise DemoError("A published article keeps its application scope. Submit a separate fix for another application.", 409)
             baseline = {key: proposal[key] for key in ("title", "steps", "applicability")}
-            scope, _ = resolution_details(resolution)
-            updated = {"title": resolution["title"], "steps": resolution["steps"], "applicability": scope}
+            updated = {key: resolution[key] for key in baseline}
             draft = {key: updated[key] if proposal["draft"][key] == baseline[key] else proposal["draft"][key]
                      for key in baseline}
             ticket.setdefault("resolution_history", []).append(previous)

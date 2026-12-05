@@ -28,7 +28,7 @@ Use **Start clean walkthrough** in the sidebar for a separate empty SQLite datab
 4. Open **Document resolution** and enter the verified steps and actual confirmation. You can select the recorded confirmation from this ticket. **Resolve and flag for Dottie review** saves the resolution and opens a linked proposal for review, including any missing proof.
 5. In **Knowledge review**, follow **Add missing evidence** if needed. Fill the prefilled source form and choose **Save and resubmit to reviewer** to return directly to that proposal. Select **Approve and publish** to make the reviewed revision available to fresh Slack requests and new Jira consultations.
 
-Expand **Review schedule** in Knowledge review to enable, pause, or change the interval. **Run review now** invokes the same job and discovers verified, eligible resolutions from that database. A fresh or reset instance has no resolution to discover. **Reset demo data** saves a SQLite backup in the workspace's `backups/` directory before clearing active records.
+Expand **Review schedule** in Knowledge review to enable, pause, or change the interval. **Run review now** invokes the same job. Both scans queue tickets resolved as **Reusable directions**, including unflagged fixes with missing evidence, and link each resolution to one proposal. They report which resolution types they skipped. The reviewer still decides whether to publish. A fresh or reset instance has no resolution to discover. **Reset demo data** saves a SQLite backup in the workspace's `backups/` directory before clearing active records.
 
 ## Evidence and reviewer decisions
 

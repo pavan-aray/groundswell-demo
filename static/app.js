@@ -694,8 +694,15 @@ function runSummary(run) {
   if (!run) return "No review run yet.";
   const source = run.trigger === "scheduled" || run.trigger === "timer" ? "Scheduled review" : "Manual review";
   const created = run.created ?? 0;
-  const duplicates = run.already_present ?? 0;
-  return `${source} · ${created} new ${created === 1 ? "proposal" : "proposals"}, 0 duplicates created${duplicates ? ` · ${duplicates} already in review history` : ""}`;
+  const summary = [source, `${created} new ${created === 1 ? "proposal" : "proposals"}`];
+  if (run.needs_evidence) summary.push(`${run.needs_evidence} need${run.needs_evidence === 1 ? "s" : ""} evidence`);
+  if (run.already_present) summary.push(`${run.already_present} already linked to proposals`);
+  if (run.inspected === 0) summary.push("No resolved tickets to review");
+  const skipped = Object.entries(run.skipped_by_kind ?? {});
+  if (skipped.length) {
+    summary.push(`Skipped ${skipped.map(([kind, count]) => `${count} ${(categories[kind] || kind).toLowerCase()}`).join(", ")}`);
+  }
+  return summary.join(" · ");
 }
 
 function proposalLabel(item) {
@@ -902,7 +909,7 @@ function renderKnowledge() {
         <div class="list-items" data-testid="review-queue">${queueCards(queue) || '<p class="list-empty">No proposals awaiting work.</p>'}</div>
         ${archive.length ? `<h3>Article history</h3><div class="list-items">${queueCards(archive)}</div>` : ""}
       </aside>
-      <div class="workspace-detail">${current ? proposalDetails(current, revision) : '<div class="content"><div class="empty-message"><h3>Find reusable fixes</h3><p>Run a review to find resolved tickets previously handed from Dottie to an analyst, including fixes nobody flagged.</p></div></div>'}</div>
+      <div class="workspace-detail">${current ? proposalDetails(current, revision) : '<div class="content"><div class="empty-message"><h3>Find reusable fixes</h3><p>Run a review to find tickets resolved as reusable directions, including unflagged fixes that still need evidence.</p></div></div>'}</div>
     </div>
   </section>`;
 }
@@ -932,15 +939,20 @@ function renderSources() {
   </div></section>`;
   const guide = sources.guide || {};
   const allowLive = guide.live_enabled !== false;
+  const linkedSheet = Boolean(guide.sheet_url);
   const localSnapshot = guide.source === "snapshot";
   const snapshotLabel = guide.source_version ? `Local guide snapshot · v${String(guide.source_version).replace(/^v/i, "")}` : "Local guide snapshot";
   const signInUrl = guide.can_sign_in ? (guide.sign_in_path || "/api/sources/oauth/start") : "";
   const signIn = signInUrl.startsWith("/api/") && !signInUrl.startsWith("//")
     ? `<a class="button primary" href="${esc(signInUrl)}" data-testid="source-sign-in">Connect Google Sheets</a>` : "";
   const verified = guide.connected && guide.last_access?.status === "ok";
+  const sheetAccess = !linkedSheet ? "No Guide Sheet linked"
+    : !allowLive ? (sources.workspace === "walkthrough" ? "Local snapshot mode in this walkthrough" : "Local snapshot mode")
+      : verified ? "Windows app access verified"
+        : guide.connected ? "Signed in · check access"
+          : guide.can_sign_in ? "Google sign-in needed" : "Windows Desktop OAuth setup needed";
   const connection = localSnapshot ? snapshotLabel : verified ? "Guide access verified"
-    : guide.connected ? "Signed in · check access"
-      : guide.configured ? "Google sign-in needed" : "Guide Sheet unavailable";
+    : sheetAccess;
   return `<section class="surface">
     ${header}
     <div class="source-grid">
@@ -951,7 +963,8 @@ function renderSources() {
       <section class="source-card">
         <div class="detail-head"><div><h3>Routing guide — Google Sheet or local snapshot</h3><p>Assignment rules for local handoffs</p></div><span data-testid="source-connection">${pill(connection, localSnapshot ? "blue" : verified ? "green" : "amber")}</span></div>
         <dl class="evidence">
-          <dt>Guide Sheet</dt><dd class="source-value">${sourceLink(guide.sheet_url, "docs.google.com", "Open the private demo Sheet", "source-sheet-link")}</dd>
+          <dt>Guide Sheet</dt><dd class="source-value">${linkedSheet ? sourceLink(guide.sheet_url, "docs.google.com", "Open the private demo Sheet", "source-sheet-link") : "No Sheet reference is set."}</dd>
+          <dt>Windows app access</dt><dd data-testid="source-sheet-access">${esc(sheetAccess)}</dd>
           ${guide.tab ? `<dt>Tab</dt><dd>${esc(guide.tab)}</dd>` : ""}
           ${guide.guide_source_url ? `<dt>Original guide</dt><dd>${sourceLink(guide.guide_source_url, "dotdash.atlassian.net", "Ticket Assignment Guide", "source-guide-link")}</dd>` : ""}
           ${guide.source_version ? `<dt>Guide version</dt><dd>${esc(guide.source_version)}</dd>` : ""}
@@ -967,7 +980,7 @@ function renderSources() {
           ${allowLive && !verified ? signIn : ""}
         </div>
         ${allowLive && guide.connected ? '<p class="small spaced" id="source-verify-description">Runs an isolated check with a temporary fictional row in the demo Sheet.</p>' : ""}
-        ${allowLive && !verified && guide.sign_in_help ? `<p class="small copy spaced" data-testid="source-sign-in-help">${esc(guide.sign_in_help)}</p>` : ""}
+        ${allowLive && linkedSheet && !verified && guide.sign_in_help ? `<p class="small copy spaced" data-testid="source-sign-in-help">${esc(guide.sign_in_help)}</p>` : ""}
       </section>
     </div>
     ${allowLive ? `<details class="source-import"${sourceImportOpen ? " open" : ""}>
@@ -1365,6 +1378,9 @@ function handleAction(action, element) {
     case "review-run":
       return perform(async () => {
         const result = accept(await api("review/run", {}));
+        if (result.run.created && route().view === "knowledge" && !editingProposal && !requestingEvidence) {
+          navigate("knowledge", result.state.proposals[0].id);
+        }
         return result;
       }, {success: result => runSummary(result.run)});
     case "proposal-edit":

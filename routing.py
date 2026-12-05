@@ -323,10 +323,13 @@ def decide_rows(rows, context, application="", request_type="", *, intent="unspe
 
 
 class SheetRouter:
-    def __init__(self, directory, *, enable_live=True, snapshot_dir=None):
+    def __init__(self, directory, *, enable_live=True, snapshot_dir=None, sheet_reference_dir=None):
         self.directory = Path(directory).resolve()
         self.enable_live = enable_live
         self.snapshot_dir = Path(snapshot_dir).resolve() if snapshot_dir is not None else self.directory
+        self.sheet_reference_dir = (
+            Path(sheet_reference_dir).resolve() if not enable_live and sheet_reference_dir is not None else self.directory
+        )
         self.lock = RLock()
         self.pending_sign_in = {}
         self.access_token = None
@@ -335,9 +338,10 @@ class SheetRouter:
         self.last_routing = None
 
     def config(self):
-        if not self.enable_live:
-            return {}
-        config = json_at(self.directory / "sheet.json")
+        return self.sheet_reference() if self.enable_live else {}
+
+    def sheet_reference(self):
+        config = json_at(self.sheet_reference_dir / "sheet.json")
         sheet_id = config.get("spreadsheet_id", "")
         if isinstance(sheet_id, str) and len(sheet_id) <= 100 and re.fullmatch(r"[\w-]+", sheet_id, re.ASCII):
             return {"id": sheet_id, "url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"}
@@ -378,7 +382,8 @@ class SheetRouter:
         return rows
 
     def status(self):
-        config = self.config()
+        reference = self.sheet_reference()
+        config = reference if self.enable_live else {}
         guide, path = self.snapshot_metadata()
         try:
             self.client()
@@ -392,7 +397,7 @@ class SheetRouter:
             source = "snapshot"
         return {
             "configured": bool(config), "connected": connected, "can_sign_in": bool(config) and client_ready,
-            "live_enabled": self.enable_live, "sheet_url": config.get("url"), "tab": TAB,
+            "live_enabled": self.enable_live, "sheet_url": reference.get("url"), "tab": TAB,
             "snapshot_available": path is not None, "snapshot_path": str(path) if path else None,
             "source": source, "last_routing": self.last_routing,
             "guide_source_url": guide.get("source_url"), "source_version": guide.get("version"),
