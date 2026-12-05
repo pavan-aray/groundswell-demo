@@ -111,10 +111,12 @@ function textValue(browser, id) {
   return browser.evaluate(`document.querySelector('[data-testid="${id}"]')?.value`);
 }
 
-async function approvalDisabled(browser) {
-  const disabled = await browser.evaluate(`(() => {const button = document.querySelector('[data-testid="proposal-publish"]'); return !!(button?.disabled && button.getClientRects().length);})()`);
-  assert.equal(disabled, true);
-  await until(() => browser.text('proposal-approval-reason'), 'reason the approval is disabled');
+async function approvalShowsGaps(browser) {
+  assert.ok(await browser.evaluate(`(() => {
+    const button = document.querySelector('[data-testid="proposal-publish"]');
+    return !!(button?.getClientRects().length && !button.disabled && button.textContent.trim() === 'Approve and publish');
+  })()`));
+  await until(() => browser.text('proposal-approval-reason'), 'the missing evidence for approval');
 }
 
 export async function freshLearning(browser, control, h) {
@@ -188,10 +190,10 @@ export async function freshLearning(browser, control, h) {
   assert.equal(flagged.proposal.confirmation, fixture.confirmation);
   assert.equal(flagged.ticket.resolution.confirmation_message_id, confirmation.entry.id);
   await h.selectProposal(browser, flagged.proposal.key);
-  await approvalDisabled(browser);
+  await approvalShowsGaps(browser);
   await h.contains(browser, 'Which requests does this fix apply to?');
   await assert.rejects(request(control.app.base, '/api/review/approve', {id: flagged.proposal.id}), /409/);
-  await browser.screenshot(join(directory, 'claude-applicability-approval-blocked.png'));
+  await browser.screenshot(join(directory, 'claude-applicability-approval-gaps.png'));
 
   await browser.click('proposal-add-evidence');
   await until(() => browser.evaluate(`location.hash === '#jira/${intake.ticket.key}/evidence'`), 'the original ticket evidence form');
@@ -246,7 +248,7 @@ export async function freshLearning(browser, control, h) {
   }, h);
   assert.ok(routingOnly.proposal.evidence_gaps.some(gap => gap.code === 'procedure'));
   await h.selectProposal(browser, routingOnly.proposal.key);
-  await approvalDisabled(browser);
+  await approvalShowsGaps(browser);
   await assert.rejects(request(control.app.base, '/api/review/approve', {id: routingOnly.proposal.id}), /409/);
-  h.passed('Explicit team routing leaves the ticket open, and a routing-only record cannot publish as a reusable article');
+  h.passed('Explicit team routing leaves the ticket open, and normal approval rejects routing-only evidence');
 }

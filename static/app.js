@@ -747,7 +747,8 @@ function proposalDetails(item, linkedRevision) {
   const canReview = !revision && Boolean(item.draft) && !waiting;
   const evidenceFormOpen = requestingEvidence?.id === item.id;
   const canPublish = canReview && item.publishable !== false && !item.evidence_gaps?.length && !isEditing && !evidenceFormOpen;
-  const canOverride = item.override_token && !revision && !isEditing && !evidenceFormOpen;
+  const canOverride = Boolean(item.override_token) && !revision && !isEditing && !evidenceFormOpen;
+  const approvalDisabled = !canPublish && !canOverride;
   const blockers = item.evidence_gaps?.map(approvalGapLabel).filter(Boolean).join(", ");
   const sourceBlockers = item.evidence_gaps?.some(gap => !["source", "draft_steps"].includes(gap.code));
   const canAddEvidence = !item.archived_source && source?.linked_proposal?.id === item.id &&
@@ -755,15 +756,18 @@ function proposalDetails(item, linkedRevision) {
   const approvalReason = isEditing ? "Save the draft before publishing."
     : evidenceFormOpen ? "Finish the evidence request before publishing."
       : revision ? "Open the current draft to approve it."
-        : waiting ? `Waiting for the analyst to resubmit evidence.${blockers ? ` Needed: ${blockers}.` : ""}`
-          : blockers ? `Approval needs: ${blockers}.` : "The source evidence has to meet the approval requirements.";
-  const approval = item.draft ? `<div class="approval-controls">
+        : canOverride ? `Missing evidence: ${blockers}. Review the gaps when you approve.`
+          : waiting ? `Waiting for the analyst to resubmit evidence.${blockers ? ` Needed: ${blockers}.` : ""}`
+            : blockers ? `Approval needs: ${blockers}.` : "The source evidence has to meet the approval requirements.";
+  const approval = item.draft && !revision ? `<div class="approval-controls spaced">
     <div class="actions">
-      ${button("Approve and publish", "proposal-publish", "primary", "proposal-publish", canPublish ? "" : 'disabled aria-describedby="proposal-approval-reason"')}
+      ${button("Approve and publish", "proposal-publish", "primary", "proposal-publish", [
+        approvalDisabled ? "disabled" : "",
+        canPublish ? "" : 'aria-describedby="proposal-approval-reason"'
+      ].filter(Boolean).join(" "))}
       ${canAddEvidence ? `<a class="button" href="${evidenceHref(source.key)}" data-testid="proposal-add-evidence">Add missing evidence</a>` : ""}
     </div>
     ${!canPublish ? `<p id="proposal-approval-reason" class="small" data-testid="proposal-approval-reason">${esc(approvalReason)}</p>` : ""}
-    ${canOverride ? `<div class="actions">${button("Approve and publish with gaps", "proposal-publish-with-gaps", "caution", "proposal-publish-with-gaps")}</div>` : ""}
   </div>` : "";
   const actions = isEditing || evidenceFormOpen ? "" : [
     !revision && !waiting && item.status !== "retired" ? button(item.draft ? "Edit" : "Edit as draft", "proposal-edit", "", "proposal-edit") : "",
@@ -820,11 +824,11 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
     <div class="detail-head"><div><p>${esc(item.key)} · Source <a href="${proposalSourceHref(item)}">${esc(item.source_key)}${item.archived_source ? " · Archived" : ""}</a> · Reviewer ${esc(item.reviewer || state.actors.reviewer)}</p><h3 tabindex="-1">${esc(visible.title || item.title)}</h3></div>
       ${pill(status, tagTone)}</div>
     ${statusNote ? `<p class="small spaced">${esc(statusNote)}</p>` : ""}
+    ${approval}
     <div class="proposal-columns spaced">
       <section class="evidence-card">
         <h4>${revision ? `Reviewed instructions · revision ${esc(revision.number)}` : item.draft ? "Proposed instructions" : item.status === "rejected" ? "Rejected instructions" : "Reviewed instructions"}</h4>
         ${isEditing ? form : `<div data-testid="proposal-preview">${copy(visible.steps)}</div>`}
-        ${approval}
         ${actions ? `<div class="actions spaced">${actions}</div>` : ""}
         ${evidenceForm}
       </section>
@@ -1387,11 +1391,12 @@ function handleAction(action, element) {
     case "proposal-reject":
       return perform(async () => accept(await api("review/reject", {id: currentProposal})), {success: "Draft rejected."});
     case "proposal-publish":
+      if (state.proposals.find(item => item.id === currentProposal)?.override_token) {
+        return openOverrideDialog();
+      }
       return perform(async () => accept(await api("review/approve", {id: currentProposal})), {
         success: result => `${result.proposal.key} revision ${result.proposal.active_revision} is published for Slack and Jira.`
       });
-    case "proposal-publish-with-gaps":
-      return openOverrideDialog();
     case "proposal-confirm-with-gaps":
       return publishWithGaps(element);
     case "article-retire":

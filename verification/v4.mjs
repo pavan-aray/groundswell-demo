@@ -175,16 +175,18 @@ export async function evidenceV4(browser, { app, directory }, h) {
   const original = flagged.proposal;
   assert.equal(original.active_revision, null);
   await h.selectProposal(browser, original.key);
-  const disabled = await browser.evaluate(`(() => {const button = document.querySelector('[data-testid="proposal-publish"]'); return !!(button?.disabled && button.getClientRects().length);})()`);
-  assert.equal(disabled, true);
+  assert.ok(await browser.evaluate(`(() => {
+    const button = document.querySelector('[data-testid="proposal-publish"]');
+    return !!(button?.getClientRects().length && !button.disabled && button.textContent.trim() === 'Approve and publish');
+  })()`));
   assert.ok(await browser.text('proposal-approval-reason'));
   assert.ok(await browser.text('proposal-add-evidence'));
   await assert.rejects(request(app.base, '/api/review/approve', {id: original.id}), /409/);
-  await browser.screenshot(join(directory, 'informatica-disabled-approval.png'));
+  await browser.screenshot(join(directory, 'informatica-approval-gaps.png'));
   await browser.click('proposal-add-evidence');
   await until(() => browser.evaluate(`location.hash === '#jira/${resolved.ticket.key}/evidence'`), 'Add missing evidence opens the original Jira ticket');
   await until(() => browser.text('jira-evidence-submit'), 'the editable evidence form');
-  h.passed('Incomplete Informatica notes expose disabled approval, a reason, and Add missing evidence, and the API rejects approval');
+  h.passed('Incomplete Informatica notes show the approval gaps and Add missing evidence, and normal approval rejects them');
 
   await h.selectProposal(browser, original.key);
   await browser.click('proposal-request-evidence');

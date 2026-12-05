@@ -72,12 +72,12 @@ async function openEvidence(browser, ticket, proposal, h, expectedFocus = 'jira-
   assert.equal(editable, true, 'The focused evidence field must be visible and hit-testable');
 }
 
-async function approvalIsBlocked(browser, app, proposal) {
-  const blocked = await browser.evaluate(`(() => {
+async function normalApprovalNeedsEvidence(browser, app, proposal) {
+  assert.ok(await browser.evaluate(`(() => {
     const button = document.querySelector('[data-testid="proposal-publish"]');
-    return !!(button?.disabled && button.getClientRects().length);
-  })()`);
-  assert.equal(blocked, true);
+    return !!(button?.getClientRects().length && !button.disabled && button.textContent.trim() === 'Approve and publish');
+  })()`));
+  assert.ok(await browser.text('proposal-approval-reason'));
   await assert.rejects(request(app.base, '/api/review/approve', {id: proposal.id}), /409/);
 }
 
@@ -101,7 +101,7 @@ export async function slackEvidenceV6(browser, { app, directory, usesEvidenceClo
   assert.ok(initial);
   assert.equal(initial.active_revision, null);
   await h.selectProposal(browser, initial.key);
-  await approvalIsBlocked(browser, app, initial);
+  await normalApprovalNeedsEvidence(browser, app, initial);
   await openEvidence(browser, original, initial, h);
   assert.equal(await fieldValue(browser, 'jira-evidence-steps'), original.resolution.steps);
   assert.equal(await fieldValue(browser, 'jira-evidence-kind'), 'routing_only');
@@ -120,7 +120,7 @@ export async function slackEvidenceV6(browser, { app, directory, usesEvidenceClo
   assert.equal(stillRouting.proposal.active_revision, null);
   assert.ok(stillRouting.proposal.evidence_gaps.some(gap => gap.code === 'kind'));
   await h.selectProposal(browser, initial.key);
-  await approvalIsBlocked(browser, app, initial);
+  await normalApprovalNeedsEvidence(browser, app, initial);
   h.passed('Real pointer and keyboard input saves verified steps on the original proposal while Routing only still blocks approval');
 
   await openEvidence(browser, original, initial, h, 'jira-evidence-kind');

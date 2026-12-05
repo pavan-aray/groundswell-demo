@@ -190,7 +190,11 @@ export async function reviewer(browser, { app, directory }, h) {
   await h.selectProposal(browser, inform.key);
   await h.contains(browser, inform.reviewer);
   assert.ok(await browser.text('proposal-blockers'));
-  assert.ok(await browser.evaluate(`document.querySelector('[data-testid="proposal-publish"]')?.disabled ?? true`));
+  assert.ok(await browser.evaluate(`(() => {
+    const button = document.querySelector('[data-testid="proposal-publish"]');
+    return !!(button?.getClientRects().length && !button.disabled && button.textContent.trim() === 'Approve and publish');
+  })()`));
+  assert.ok(await browser.text('proposal-approval-reason'));
   for (const proposal of [iac, inform]) {
     await assert.rejects(request(app.base, '/api/review/approve', {id: proposal.id}), /409/);
   }

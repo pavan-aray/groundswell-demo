@@ -11,7 +11,7 @@ async function action(browser, id, route, description, h) {
   return (await h.modelCalls(browser, route, from, description)).response;
 }
 
-async function proposalFor(browser, {question, topic, steps}, h) {
+async function proposalFor(browser, {question, topic, steps, expectGaps = true}, h) {
   const intake = await h.jiraIntake(browser, question);
   await browser.clickSelector('[data-testid="jira-resolution"] summary');
   const form = 'form[data-form="jira-resolve"]';
@@ -27,18 +27,27 @@ async function proposalFor(browser, {question, topic, steps}, h) {
   assert.equal(result.proposal.source_key, intake.ticket.key);
   assert.equal(result.proposal.draft.steps, steps);
   assert.equal(result.proposal.active_revision, null);
-  assert.ok(result.proposal.override_token);
+  if (expectGaps) assert.ok(result.proposal.override_token);
+  else {
+    assert.deepEqual(result.proposal.evidence_gaps, []);
+    assert.ok(!result.proposal.override_token);
+  }
   await h.selectProposal(browser, result.proposal.key);
   return result.proposal;
 }
 
-async function normalApprovalIsBlocked(browser, app, proposal) {
-  const blocked = await browser.evaluate(`(() => {
-    const control = document.querySelector('[data-testid="proposal-publish"]');
-    return !!(control?.disabled && control.getClientRects().length);
-  })()`);
-  assert.equal(blocked, true);
+async function normalApprovalRejectsGaps(app, proposal) {
   await assert.rejects(request(app.base, '/api/review/approve', { id: proposal.id }), /409/);
+}
+
+async function assertPrimaryApproval(browser) {
+  const primary = await browser.evaluate(`(() => {
+    const button = document.querySelector('[data-testid="proposal-publish"]');
+    const preview = document.querySelector('[data-testid="proposal-preview"]');
+    return button && preview && button.innerText.trim() === 'Approve and publish' && !button.disabled
+      && button.getClientRects().length > 0 && Boolean(button.compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING);
+  })()`);
+  assert.equal(primary, true);
 }
 
 async function assertShownGaps(browser, id, gaps) {
@@ -51,11 +60,13 @@ async function assertShownGaps(browser, id, gaps) {
 }
 
 async function openConfirmation(browser, proposal) {
-  assert.equal((await browser.text('proposal-publish-with-gaps')).trim(), 'Approve and publish with gaps');
-  await browser.click('proposal-publish-with-gaps');
+  await assertPrimaryApproval(browser);
+  const from = browser.records.length;
+  await browser.click('proposal-publish');
   await until(() => browser.evaluate('!!document.querySelector("dialog[open]")'), 'the explicit publish-with-gaps dialog');
   assert.ok(await browser.text('publish-with-gaps-dialog'));
   await assertShownGaps(browser, 'publish-with-gaps-evidence', proposal.evidence_gaps);
+  assert.ok(!browser.records.slice(from).some(record => ['/api/review/approve', '/api/review/approve-with-gaps'].includes(record.route)));
 }
 
 async function confirmOverride(browser, candidate, h) {
@@ -83,7 +94,7 @@ export async function reviewerOverrideV7(browser, { app, directory }, h) {
     question: 'Where can I find Groundswell for donation matching?', topic: 'Groundswell', steps: scopedSteps,
   }, h);
   assert.deepEqual(original.evidence_gaps.map(gap => gap.code), ['procedure']);
-  await normalApprovalIsBlocked(browser, app, original);
+  await normalApprovalRejectsGaps(app, original);
   await openConfirmation(browser, original);
   await browser.screenshot(join(directory, 'publish-with-gaps-confirmation.png'));
   const cancelFrom = browser.records.length;
@@ -99,7 +110,7 @@ export async function reviewerOverrideV7(browser, { app, directory }, h) {
   assert.equal(unavailable.answer.model_status, 'completed');
   assert.equal(unavailable.answer.article, null);
   assert.ok(!unavailable.answer.text.includes(scopedSteps));
-  h.passed('Normal approval is blocked, the override dialog lists the exact gap, and Cancel leaves the draft out of Qwen-backed retrieval');
+  h.passed('The top Approve and publish button opens exact gap confirmation, the ordinary endpoint rejects it, and Cancel leaves the draft out of retrieval');
 
   await h.selectProposal(browser, original.key);
   await browser.click('proposal-edit');
@@ -150,7 +161,7 @@ export async function reviewerOverrideV7(browser, { app, directory }, h) {
   }, h);
   assert.equal(missingScope.topic, 'unknown');
   assert.ok(missingScope.evidence_gaps.some(gap => gap.code === 'scope'));
-  await normalApprovalIsBlocked(browser, app, missingScope);
+  await normalApprovalRejectsGaps(app, missingScope);
   await openConfirmation(browser, missingScope);
   const unscoped = await confirmOverride(browser, missingScope, h);
   assert.equal(unscoped.topic, 'unknown');
@@ -160,4 +171,19 @@ export async function reviewerOverrideV7(browser, { app, directory }, h) {
   assert.equal(noMatch.answer.article, null);
   assert.ok(!noMatch.answer.text.includes(unscopedSteps));
   h.passed('An explicit override records a revision with missing app scope and keeps it outside Dottie’s matching set');
+
+  const complete = await proposalFor(browser, {
+    question: 'How do I open Claude in the demo launcher?', topic: 'Claude', expectGaps: false,
+    steps: 'Open the fictional demo launcher.\nSelect Claude.\nVerify the training portal opens.',
+  }, h);
+  await assertPrimaryApproval(browser);
+  const from = browser.records.length;
+  const approved = (await action(browser, 'proposal-publish', '/api/review/approve', 'publish the completed evidence directly', h)).proposal;
+  assert.equal(approved.id, complete.id);
+  assert.equal(approved.active_revision, 1);
+  assert.equal(approved.revisions[0].steps, complete.draft.steps);
+  assert.ok(!approved.revisions[0].approval_override);
+  assert.ok(!browser.records.slice(from).some(record => record.route === '/api/review/approve-with-gaps'));
+  assert.equal(await browser.evaluate('!!document.querySelector("dialog[open]")'), false);
+  h.passed('The same top Approve and publish button publishes complete evidence through the ordinary endpoint');
 }
