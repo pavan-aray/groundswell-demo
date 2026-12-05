@@ -9,12 +9,14 @@ APPLICATIONS = {
     GROUNDSWELL: ("Groundswell", "employee donation matching", "matching gifts"),
     "claude": ("Claude", "Claude AI", "Anthropic Claude"),
     "aam": ("AAM", "Media Intelligence Center"),
+    "iac": ("IAC", "IAC Support"),
 }
 GIVING = re.compile(r"\b(?:donat\w*|charit\w*|giving|gift\w*|non[ -]?profit\w*)\b", re.I)
 MATCH = re.compile(r"\b(?:match\w*|contribut\w*|employer|portal|app)\b", re.I)
 APPROVAL = re.compile(r"\b(?:manager|supervisor)\b.{0,90}\bapprov\w*|\bapprov\w*.{0,90}\b(?:manager|supervisor)\b", re.I | re.S)
 ACCESS_REQUEST = re.compile(r"\b(?:need|request|grant|get|obtain|enable|provide|require)\b.{0,60}\baccess\b|\baccess\s+request\b", re.I)
 FAILED_STEP = re.compile(r"\b(?:don['’]?t see|can['’]?t see|not showing|access denied|error|fails? to|won['’]?t open)\b", re.I)
+SUPPORT_REQUEST = re.compile(r"\b(?:support|troubleshoot\w*|technical help)\b", re.I)
 
 
 def normalized(text):
@@ -32,6 +34,8 @@ def explicit_topic(text):
         return found[0]
     if not found and GIVING.search(text) and MATCH.search(text):
         return GROUNDSWELL
+    if not found and terms_in(text, "Okta"):
+        return "okta"
     return "unknown"
 
 
@@ -75,8 +79,8 @@ def small_talk(text):
     phrase = normalized(text.replace("’", "'"))
     if re.fullmatch(r"(?:hi|hello|hey)(?: there| dottie)?", phrase):
         return "greeting"
-    if re.fullmatch(r"(?:what(?: s| is) (?:the )?time(?: now)?|what time is it(?: now)?|current time|time now)", phrase):
-        return "clock"
+    if re.fullmatch(r"(?:what(?:s| s| is) (?:the )?time(?: now)?|what time is it(?: now)?|current time|time now)", phrase):
+        return "current_time"
     return ""
 
 
@@ -85,6 +89,8 @@ def request_type(question, history, intent):
         return "technical problem"
     if intent == "access" or any(ACCESS_REQUEST.search(text) for text in (question, *history[-3:])):
         return "access request"
+    if SUPPORT_REQUEST.search(question):
+        return "technical problem"
     if intent == "directions":
         return "directions"
     return "general inquiry"

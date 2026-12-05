@@ -1,6 +1,7 @@
 const workspace = document.querySelector("#workspace");
 const notice = document.querySelector("#notice");
 const modal = document.querySelector("#modal");
+const workspaceStorageKey = "groundswell-walkthrough";
 const names = {slack: "Slack", jira: "Jira", knowledge: "Knowledge review", sources: "Data sources"};
 const categories = {
   reusable: "Reusable directions",
@@ -23,13 +24,23 @@ const matchStatuses = {
 };
 const routeStatuses = {
   matched: "Guide rule matched",
+  contact_only: "Support contact found",
   missing: "No guide match",
   ambiguous: "Multiple possible rules",
   unavailable: "Guide unavailable",
   simulated: "Simulated routing"
 };
 const proposalStatus = {draft: "In review", published: "Published", rejected: "Rejected", retired: "Retired"};
+const reviewStatuses = {
+  awaiting_review: "Awaiting review",
+  needs_evidence: "Needs evidence",
+  returned_to_analyst: "Returned to analyst",
+  approved: "Published",
+  rejected: "Rejected",
+  retired: "Retired"
+};
 let state;
+let workspaceId = sessionStorage.getItem(workspaceStorageKey) || "";
 let model;
 let sources;
 let sourcesError;
@@ -41,6 +52,7 @@ let currentThread;
 let currentTicket;
 let currentProposal;
 let editingProposal;
+let requestingEvidence;
 let creatingTicket = false;
 let scheduleOpen = false;
 let pendingSchedule;
@@ -92,10 +104,12 @@ async function api(path, body) {
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify(body)
   };
+  if (workspaceId) options.headers = {...options.headers, "X-Groundswell-Workspace": workspaceId};
   const response = await fetch(`/api/${path}`, options);
   const data = await response.json();
   if (!response.ok) {
     const error = new Error(data.error || `Local request failed (${response.status}).`);
+    error.status = response.status;
     error.sources = data.sources;
     throw error;
   }
@@ -159,6 +173,19 @@ function modelStatus(answer) {
   return modelStatuses[answer.model_status] ?? (answer.kind === "unavailable" ? "Classification failed" : "Classified locally");
 }
 
+function requestHandling(answer) {
+  if (isClockAnswer(answer)) return answer.recognition === "qwen"
+    ? "Local Qwen recognized the request · device clock supplied the time"
+    : "Local device clock · direct response";
+  if (answer.recognition === "direct" || answer.model_status === "not_needed") return "Direct application response";
+  if (answer.model_status === "legacy_unverified") return "Request handling unavailable for this record";
+  return "Local Qwen";
+}
+
+function isClockAnswer(answer) {
+  return ["current_time", "clock"].includes(answer?.intent);
+}
+
 function modelDialogContent() {
   const answer = selectedDiagnostic?.answer ?? displayedAnswer() ?? recentAnswer;
   const attempts = selectedDiagnostic?.attempts ?? [];
@@ -166,8 +193,10 @@ function modelDialogContent() {
     <p class="small">${model ? esc(model.detail) : "Checking the local Ollama connection…"}</p>
     <dl class="evidence">
       <dt>Ollama</dt><dd>${model ? pill(model.available ? "Available" : "Unavailable", model.available ? "green" : "red") : "Checking"}</dd>
-      <dt>Model</dt><dd>${esc(model?.model || "qwen3:1.7b")}</dd>
+      <dt>Configured model</dt><dd>${esc(model?.model || "qwen3:1.7b")}</dd>
       ${answer ? `<dt>Request status</dt><dd data-testid="diagnostic-request-status">${esc(modelStatus(answer))}${modelText(answer) ? ` · ${modelText(answer)}` : ""}</dd>
+      <dt>Request handling</dt><dd data-testid="diagnostic-handling">${esc(requestHandling(answer))}</dd>
+      ${answer.recognition ? `<dt>Recognition</dt><dd>${esc(answer.recognition === "direct" ? "Direct" : "Local Qwen")}</dd>` : ""}
       ${answer.match_status ? `<dt>Knowledge lookup</dt><dd data-testid="diagnostic-match-status">${esc(matchStatuses[answer.match_status] || answer.match_status)}</dd>` : ""}
       ${answer.request_id ? `<dt>Request ID</dt><dd class="source-value">${esc(answer.request_id)}</dd>` : ""}
       ${answer.application ? `<dt>App or service</dt><dd>${esc(answer.application)}</dd>` : ""}
@@ -210,24 +239,35 @@ function renderSlack() {
   currentThread = thread?.id;
   const strings = state.actors;
   const messages = thread?.messages ?? [];
-  const latest = messages.filter(item => item.answer).at(-1);
+  const threadTicket = state.tickets.find(ticket => ticket.key === thread?.ticket_key);
+  const latestHelp = messages.findLast(item => canOfferHelp(item.answer));
   const threadList = threads.map(item =>
     `<a class="list-item" href="${href("slack", item.id)}" aria-current="${item.id === currentThread}" data-testid="slack-thread"><strong>${esc(clamped(item.title || "New IT help thread", 62))}</strong><small>${item.ticket_key ? `Ticket ${esc(item.ticket_key)}` : "#it-help"}</small></a>`).join("");
   const messageList = messages.map(item => {
     const dottie = item.author === "dottie";
     const author = dottie ? "Dottie" : strings.employee;
-    return `<article class="message" data-testid="${dottie ? "slack-reply" : "slack-message"}"${item.answer ? ` data-answer-kind="${esc(item.answer.kind)}"` : ""}>
+    const answer = item.answer;
+    const linkedTicket = item.in_reply_to && state.tickets.find(ticket => ticket.origin === "slack" &&
+      (ticket.slack_event_id === item.in_reply_to || ticket.slack_event_ids?.includes(item.in_reply_to)));
+    const ticket = linkedTicket || (item.id === latestHelp?.id && !threadTicket?.slack_event_id ? threadTicket : undefined);
+    const helpAction = canOfferHelp(answer) && item.in_reply_to && !ticket
+      ? button(threadTicket?.status === "open" ? "Update IT help ticket" : "Get IT help", "slack-handoff", "primary", "slack-handoff", `data-id="${esc(item.in_reply_to)}"`) : "";
+    const retry = answer?.kind === "unavailable"
+      ? button("Retry", "slack-retry", "", "slack-retry", `data-id="${esc(item.id)}"`) : "";
+    const clock = isClockAnswer(answer);
+    const diagnostics = clock ? button("Request diagnostics", "slack-diagnostics", "slim", "slack-diagnostics", `data-id="${esc(item.id)}"`) : "";
+    return `<article class="message" data-testid="${dottie ? "slack-reply" : "slack-message"}" data-message-id="${esc(item.id)}"${answer ? ` data-answer-kind="${esc(answer.kind)}" data-answer-intent="${esc(answer.intent)}" data-recognition="${esc(answer.recognition)}" data-in-reply-to="${esc(item.in_reply_to)}"` : ""}>
       <span class="avatar ${dottie ? "dottie" : ""}" aria-hidden="true">${esc(dottie ? "D" : initials(author))}</span>
       <div>
-        <div class="byline"><strong>${esc(author)}</strong>${dottie ? pill("Employee-visible", "green") : ""}${timestamp(item.at)}</div>
-        ${copy(item.text)}${citation(item.answer?.article)}
+        <div class="byline"><strong>${esc(author)}</strong>${dottie ? pill("Employee-visible", "green") : ""}${clock ? pill("Local device clock", "blue") : ""}${timestamp(item.at)}</div>
+        ${copy(item.text)}${citation(answer?.article)}
+        ${answer?.routing?.contact ? supportContact(answer.routing, true, answer.request_type) : ""}
+        ${ticket ? `<div class="callout ticket-handoff" data-testid="slack-ticket"><strong>IT help requested</strong><p class="small">Local ticket <a href="${href("jira", ticket.key)}">${esc(ticket.key)}</a> · ${esc(ticket.owner)}</p></div>` : ""}
+        ${helpAction || retry || diagnostics ? `<div class="actions spaced">${helpAction}${retry}${diagnostics}</div>` : ""}
+        ${answer?.kind === "unavailable" && answer.reason ? `<p class="small spaced">${esc(answer.reason)}</p>` : ""}
       </div>
     </article>`;
   }).join("");
-  const help = latest && ["handoff", "clarify", "unavailable"].includes(latest.answer.kind);
-  const ticket = state.tickets.find(item => item.key === thread?.ticket_key);
-  const handoff = ticket ? `<div class="callout ticket-handoff" data-testid="slack-ticket"><strong>IT help requested</strong><p class="small">Your request is in local ticket <a href="${href("jira", ticket.key)}">${esc(ticket.key)}</a> · ${esc(ticket.owner)}</p></div>` : "";
-  const canUpdateTicket = ticket?.status === "open" && ticket.slack_event_id !== latest?.in_reply_to;
   return `<section class="surface">
     ${workspaceHeader("slack", "Employee view · #it-help", button("New thread", "slack-new", "", "slack-new"))}
     <div class="workspace-layout">
@@ -236,12 +276,6 @@ function renderSlack() {
         <div class="thread-head"><h3>${esc(thread?.title || "#it-help")}</h3><span>${esc(strings.employee)} · employee</span></div>
         <div class="messages" aria-label="Thread messages">
           ${messageList || '<div class="empty-message"><h3>Ask Dottie for IT help</h3><p>Try “Where’s Groundswell?” or ask about another app. Your reply will appear in this thread.</p></div>'}
-          ${handoff}
-          ${help ? `<div class="actions">
-            ${!ticket || canUpdateTicket ? button(ticket ? "Update IT help ticket" : "Get IT help", "slack-handoff", "primary", "slack-handoff") : ""}
-            ${latest.answer.kind === "unavailable" ? button("Retry", "slack-retry", "", "slack-retry", `data-id="${esc(latest.id)}"`) : ""}
-          </div>` : ""}
-          ${latest?.answer.kind === "unavailable" && latest.answer.reason ? `<p class="small">${esc(latest.answer.reason)}</p>` : ""}
         </div>
         <form class="thread-composer" data-form="slack-send">
           <div class="composer-box"><label class="sr-only" for="slack-input">Message Dottie</label>
@@ -253,9 +287,64 @@ function renderSlack() {
   </section>`;
 }
 
+function canOfferHelp(answer) {
+  return answer && ["handoff", "clarify", "unavailable"].includes(answer.kind);
+}
+
+function supportContact(routing, compact = false, requestType = "") {
+  const contact = routing?.contact;
+  if (!contact) return "";
+  const access = /\b(access|provisioning)\b/i.test(requestType || routing.rule?.request_type || "");
+  const showAddress = contact.address && !(compact && access && /support/i.test(contact.purpose || ""));
+  if (!showAddress && !contact.provisioning_owner_missing) return "";
+  return `<div class="callout support-contact spaced" data-testid="${compact ? "slack-support-contact" : "jira-support-contact"}">
+    <h4>${showAddress ? "Support contact" : "Access routing"}</h4>
+    ${showAddress ? `<p class="source-value"><strong>${esc(contact.address)}</strong></p>` : ""}
+    ${showAddress && contact.purpose ? copy(contact.purpose) : ""}
+    ${contact.provisioning_owner_missing ? '<p class="small spaced">The guide has no provisioning owner for this request.</p>' : ""}
+    ${compact && routing.source_label ? `<p class="small spaced" data-testid="slack-route-source">${esc(routing.source_label)}${routing.rule?.row ? ` · Guide row ${esc(routing.rule.row)}` : ""}</p>` : ""}
+  </div>`;
+}
+
 function ticketList(tickets, empty) {
   return `<div class="list-items">${tickets.map(ticket =>
     `<a class="list-item" href="${href("jira", ticket.key)}" aria-current="${ticket.key === currentTicket && !creatingTicket}" data-testid="jira-ticket"><strong>${esc(ticket.key)}</strong><small>${esc(clamped(ticket.title, 62))}</small></a>`).join("") || `<p class="list-empty">${empty}</p>`}</div>`;
+}
+
+function resolutionFields(resolution = {}, evidence = false) {
+  const attr = name => evidence ? test(`jira-evidence-${name}`) : "";
+  const topic = resolution.application || (resolution.topic !== "unknown" ? resolution.topic : "") || "";
+  return `
+    <label>Instructions or fix<textarea name="steps" required maxlength="4000"${attr("steps")}>
+${esc(resolution.steps)}</textarea></label>
+    <label>Employee confirmation<textarea name="confirmation" maxlength="4000" placeholder="What did the employee confirm?"${attr("confirmation")}>
+${esc(resolution.confirmation)}</textarea></label>
+    <div class="field-group">
+      <label>Resolution type<select name="kind"${attr("kind")}>${Object.entries(categories).map(([value, label]) => `<option value="${value}"${resolution.kind === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>
+      <label>App or service<input name="topic" maxlength="120"${test(evidence ? "jira-evidence-topic" : "resolution-topic")} value="${esc(topic)}" placeholder="Use the app name, or leave blank for automatic detection"></label>
+    </div>
+    <label>Article title<input name="title" maxlength="180"${test(evidence ? "jira-evidence-title" : "resolution-title")} value="${esc(resolution.title)}" placeholder="Optional. Leave blank to use a title based on the resolution."></label>`;
+}
+
+function analystEvidence(ticket) {
+  const link = ticket.linked_proposal;
+  if (!link) return "";
+  const item = state.proposals.find(proposal => proposal.id === link.id) ?? link;
+  const waiting = awaitsAnalyst(item);
+  const lastRequest = item.review_history?.findLast(entry => ["request_evidence", "return_to_analyst"].includes(entry.action) ||
+    /evidence requested|requested evidence|returned to analyst/i.test(entry.action || ""));
+  return `<div class="content" data-testid="jira-evidence">
+    <div class="detail-head"><div><h4 class="section-title">Knowledge review</h4>
+      <p>Proposal <a href="${href("knowledge", link.id)}">${esc(link.key)}</a> · Reviewer ${esc(link.reviewer || state.actors.reviewer)}</p></div>
+      ${pill(proposalLabel(item), waiting ? "amber" : "blue")}</div>
+    ${lastRequest?.detail ? `<div class="callout warning"><h4>Reviewer note</h4>${copy(lastRequest.detail)}
+      <p class="small spaced">${esc(lastRequest.by || lastRequest.actor)} · ${timestamp(lastRequest.at, true)}</p></div>` : ""}
+    ${waiting ? `${gapList(item.evidence_gaps, "jira-evidence-gaps")}
+      <form class="fields spaced" data-form="jira-resubmit" data-proposal="${esc(link.id)}">
+        ${resolutionFields(ticket.resolution ?? {}, true)}
+        <div class="actions"><button class="button primary" type="submit" data-testid="jira-evidence-submit">Save evidence and resubmit</button></div>
+      </form>` : ""}
+  </div>`;
 }
 
 function jiraDetails(ticket) {
@@ -297,10 +386,12 @@ function jiraDetails(ticket) {
     <div class="suggestion-heading"><h4>Handoff routing</h4>${pill(routeStatuses[assignment.status] || assignment.status || "Routing recorded", assignment.status === "matched" ? "green" : "amber")}</div>
     <dl class="evidence">
       <dt>Queue</dt><dd data-testid="jira-route-owner">${esc(handoffOwner)}</dd>
-      <dt>Matched rule</dt><dd class="copy" data-testid="jira-route-rule">${esc(routingRule(assignment.rule))}</dd>
+      ${assignment.source_label ? `<dt>Routing source</dt><dd data-testid="jira-route-source">${esc(assignment.source_label)}</dd>` : ""}
+      <dt>Matched rule</dt><dd class="copy" data-testid="jira-route-rule">${esc(routingRule(assignment.rule, assignment.source_label))}</dd>
       ${assignment.rule?.conditions ? `<dt>Conditions</dt><dd class="copy">${esc(assignment.rule.conditions)}</dd>` : ""}
       <dt>Routing reason</dt><dd class="copy" data-testid="jira-route-reason">${esc(assignment.detail)}</dd>
     </dl>
+    ${supportContact(assignment)}
     ${assign ? `<div class="actions">${assign}</div>` : ""}
   </div>` : assign ? `<div class="actions">${assign}</div><p class="small">${esc(state.routing.detail)}</p>` : "";
   const earlierMessages = (ticket.slack_context ?? []).slice(1, -1);
@@ -324,13 +415,7 @@ function jiraDetails(ticket) {
   const resolution = canResolve ? `<details class="content" data-testid="jira-resolution">
     <summary>Document resolution</summary>
     <form class="fields spaced" data-form="jira-resolve">
-      <label>Instructions or fix<textarea name="steps" required maxlength="4000"></textarea></label>
-      <label>Employee confirmation<textarea name="confirmation" maxlength="4000" placeholder="What did the employee confirm?"></textarea></label>
-      <div class="field-group">
-        <label>Resolution type<select name="kind">${Object.entries(categories).map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}</select></label>
-        <label>App or service<input name="topic" maxlength="120" data-testid="resolution-topic" placeholder="Use the app name, or leave blank for automatic detection"></label>
-      </div>
-      <label>Article title<input name="title" maxlength="180" data-testid="resolution-title" placeholder="Optional. Leave blank to use a title based on the resolution."></label>
+      ${resolutionFields()}
       <div class="actions"><button class="button primary" type="submit" data-testid="jira-resolve">Resolve ticket</button></div>
     </form>
   </details>` : "";
@@ -340,7 +425,7 @@ function jiraDetails(ticket) {
       ${details}
   </div>
   <div class="content replies">${privateBox}${routing}${sentBox}</div>
-  ${context}${history}${notes}${documented}${resolution}`;
+  ${analystEvidence(ticket)}${context}${history}${notes}${documented}${resolution}`;
 }
 
 function renderJira() {
@@ -365,10 +450,11 @@ function renderJira() {
   </section>`;
 }
 
-function routingRule(rule) {
+function routingRule(rule, source = "") {
   if (!rule) return "No applicable rule";
   if (typeof rule === "string") return rule;
-  return [...new Set([rule.heading, rule.service, rule.request_type, rule.row ? `Sheet row ${rule.row}` : ""].filter(Boolean))].join(" · ");
+  const row = source.startsWith("Local guide snapshot") ? "Guide row" : "Sheet row";
+  return [...new Set([rule.heading, rule.service, rule.request_type, rule.row ? `${row} ${rule.row}` : ""].filter(Boolean))].join(" · ");
 }
 
 function runSummary(run) {
@@ -380,7 +466,31 @@ function runSummary(run) {
 }
 
 function proposalLabel(item) {
-  return item.status === "published" && item.draft ? "Published + draft" : proposalStatus[item.status] || item.status;
+  return reviewStatuses[item.review_status] ||
+    (item.status === "published" && item.draft ? "Published + draft" : proposalStatus[item.status] || item.status);
+}
+
+function awaitsAnalyst(item) {
+  return ["needs_evidence", "returned_to_analyst"].includes(item.review_status);
+}
+
+function gapList(gaps, id = "") {
+  if (!gaps?.length) return "";
+  return `<div class="review-gaps"${test(id)}><strong>Evidence needed</strong>
+    <ul>${gaps.map(gap => `<li data-gap-code="${esc(gap.code)}"><span>${esc(gap.label || gap)}</span>${gap.detail ? `<p class="small">${esc(gap.detail)}</p>` : ""}</li>`).join("")}</ul>
+  </div>`;
+}
+
+function reviewQueueItem(item, selected) {
+  const title = item.draft?.title || item.revisions.find(entry => entry.number === item.active_revision)?.title || last(item.revisions)?.title || item.title;
+  const waiting = awaitsAnalyst(item);
+  const owner = item.assignee || (waiting ? state.actors.analyst : item.reviewer) || state.actors.reviewer;
+  return `<article class="review-queue-item${selected ? " selected" : ""}">
+    <a href="${href("knowledge", item.id)}" class="queue-proposal" aria-current="${selected}" data-testid="proposal-link"><strong>${esc(title)}</strong><small>${esc(item.key)}</small></a>
+    <div class="pills">${pill(proposalLabel(item), waiting || item.draft ? "amber" : item.active_revision ? "green" : "")}</div>
+    <p class="small queue-meta"><strong>Assigned to</strong> ${esc(owner)} <span aria-hidden="true">·</span> <a href="${href("jira", item.source_key)}">${esc(item.source_key)}</a></p>
+    ${item.evidence_gaps?.length ? `<ul class="queue-gaps">${item.evidence_gaps.map(gap => `<li>${esc(gap.label || gap)}</li>`).join("")}</ul>` : ""}
+  </article>`;
 }
 
 function proposalDetails(item, linkedRevision) {
@@ -393,12 +503,23 @@ function proposalDetails(item, linkedRevision) {
   const application = item.application ?? source?.resolution?.application;
   const searchTerms = Array.isArray(item.search_terms) ? item.search_terms : [];
   const isEditing = editingProposal === item.id;
-  const actions = isEditing ? "" : [
-    !revision && item.status !== "retired" ? button(item.draft ? "Edit" : "Edit as draft", "proposal-edit", "", "proposal-edit") : "",
-    item.draft || item.status === "draft" ? button("Reject", "proposal-reject", "danger", "proposal-reject") : "",
-    (item.draft || item.status === "draft") && item.publishable !== false ? button("Approve and publish", "proposal-publish", "primary", "proposal-publish") : "",
+  const waiting = awaitsAnalyst(item);
+  const canReview = !revision && Boolean(item.draft) && !waiting;
+  const canPublish = canReview && item.publishable !== false && !item.evidence_gaps?.length;
+  const evidenceFormOpen = requestingEvidence?.id === item.id;
+  const actions = isEditing || evidenceFormOpen ? "" : [
+    !revision && !waiting && item.status !== "retired" ? button(item.draft ? "Edit" : "Edit as draft", "proposal-edit", "", "proposal-edit") : "",
+    canReview ? button("Request evidence", "proposal-request-evidence", canPublish ? "" : "primary", "proposal-request-evidence") : "",
+    canReview ? button("Return to analyst", "proposal-return", "", "proposal-return") : "",
+    canReview ? button("Reject", "proposal-reject", "danger", "proposal-reject") : "",
+    canPublish ? button("Approve and publish", "proposal-publish", "primary", "proposal-publish") : "",
     item.active_revision ? button("Retire article", "article-retire", "danger", "article-retire") : ""
   ].join("");
+  const evidenceAction = requestingEvidence?.action === "return_to_analyst" ? "Return to analyst" : "Request evidence";
+  const evidenceForm = evidenceFormOpen ? `<form class="fields spaced" data-form="proposal-request-evidence">
+    <label>Reviewer note <span class="small">(optional)</span><textarea name="detail" data-testid="proposal-evidence-request-notes" maxlength="1000" placeholder="What should the analyst check or add?"></textarea></label>
+    <div class="actions"><button class="button primary" type="submit" data-testid="proposal-evidence-request-submit">${evidenceAction}</button>${button("Cancel", "proposal-evidence-cancel")}</div>
+  </form>` : "";
   const form = `<form class="fields" data-form="proposal-save">
     <label>Article title<input name="title" required maxlength="180" value="${esc(visible.title || item.title)}"></label>
     <label>Proposed instructions<textarea class="steps" name="steps" data-testid="proposal-steps" required maxlength="4000">
@@ -408,20 +529,27 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
     <div class="actions"><button class="button primary" type="submit" data-testid="proposal-save">Save draft</button>${button("Cancel", "proposal-cancel")}</div>
   </form>`;
   const routeNote = item.trigger === "flag" || item.trigger === "manual_flag" ? "Analyst flagged the resolution" : "Review found the resolution in the handoff history";
-  const tagTone = item.status === "published" ? "green" : item.status === "draft" ? "amber" : item.status === "rejected" ? "red" : "";
+  const tagTone = waiting || item.draft ? "amber" : item.status === "published" ? "green" : item.status === "rejected" ? "red" : "";
   const statusNote = active && item.draft
     ? `Revision ${item.active_revision} stays active while the draft is reviewed.`
-    : item.status === "retired" ? "Fresh requests no longer use this article."
-      : item.status === "rejected" ? "This draft was rejected."
-        : item.draft && item.publishable === false ? "Review only. Publishing requires confirmed reusable directions."
-          : item.draft ? "Dottie can use these instructions after approval." : "";
+    : waiting ? "The assigned analyst can add evidence and resubmit on the source ticket."
+      : item.status === "retired" ? "Fresh requests no longer use this article."
+        : item.status === "rejected" ? "This draft was rejected."
+          : item.draft && !canPublish && !revision ? "Publishing is blocked until the source evidence meets the requirements."
+            : item.draft ? "Dottie can use these instructions after approval." : "";
   const revisionList = item.revisions.length ? `<ul class="clean-list">${[...item.revisions].reverse().map(entry =>
     `<li class="event"><strong><a href="${href("knowledge", item.key, entry.number)}">Revision ${esc(entry.number)}</a></strong> ${entry.number === item.active_revision ? pill("Active", "green") : entry.retired_at ? pill("Retired") : entry.superseded_at ? pill("Superseded") : ""}<p class="small">Approved by ${esc(entry.approved_by)} · ${timestamp(entry.approved_at, true)}${entry.retired_at ? ` · retired ${timestamp(entry.retired_at, true)}` : ""}</p></li>`).join("")}</ul>` : '<p class="small">No approved revisions.</p>';
-  const decisionList = decisions.length ? `<div class="content"><h4 class="section-title">Review decisions</h4><ul class="clean-list">
-    ${[...decisions].reverse().map(entry => `<li class="event"><strong>${esc(entry.action)}</strong><p class="small">${esc(entry.by)} · ${timestamp(entry.at, true)}</p>${entry.draft ? `<details><summary class="small">View draft at this decision</summary>${copy(entry.draft.steps)}</details>` : ""}</li>`).join("")}
+  const decisionList = decisions.length ? `<div class="content" data-testid="proposal-decisions"><h4 class="section-title">Edits and decisions</h4><ul class="clean-list">
+    ${[...decisions].reverse().map(entry => `<li class="event"><strong>${esc(reviewAction(entry.action))}</strong>
+      <p class="small">${esc(entry.by || entry.actor)} · ${timestamp(entry.at, true)}</p>
+      ${entry.detail ? copy(entry.detail) : ""}
+      ${entry.draft || entry.updated_draft ? `<details><summary class="small">View ${entry.updated_draft ? "draft changes" : "draft at this decision"}</summary>
+        ${entry.draft ? draftHistory(entry.draft, entry.updated_draft ? "Previous draft" : "Draft at decision") : ""}
+        ${entry.updated_draft ? draftHistory(entry.updated_draft, "Updated draft") : ""}
+      </details>` : ""}</li>`).join("")}
   </ul></div>` : "";
   return `<div class="content" data-testid="proposal-details">
-    <div class="detail-head"><div><p>${esc(item.key)} · Source <a href="${href("jira", item.source_key)}">${esc(item.source_key)}</a></p><h3>${esc(visible.title || item.title)}</h3></div>
+    <div class="detail-head"><div><p>${esc(item.key)} · Source <a href="${href("jira", item.source_key)}">${esc(item.source_key)}</a> · Reviewer ${esc(item.reviewer || state.actors.reviewer)}</p><h3>${esc(visible.title || item.title)}</h3></div>
       ${pill(proposalLabel(item), tagTone)}</div>
     ${statusNote ? `<p class="small spaced">${esc(statusNote)}</p>` : ""}
     <div class="proposal-columns spaced">
@@ -429,6 +557,7 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
         <h4>${revision ? `Reviewed instructions · revision ${esc(revision.number)}` : item.draft ? "Proposed instructions" : item.status === "rejected" ? "Rejected instructions" : "Reviewed instructions"}</h4>
         ${isEditing ? form : `<div data-testid="proposal-preview">${copy(visible.steps)}</div>`}
         ${actions ? `<div class="actions spaced">${actions}</div>` : ""}
+        ${evidenceForm}
       </section>
       <section class="evidence-card">
         <h4>Evidence from <a href="${href("jira", item.source_key)}">${esc(item.source_key)}</a></h4>
@@ -439,11 +568,29 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
         ${application ? `<p><strong>App or service</strong></p>${copy(application)}` : ""}
         ${searchTerms.length ? `<p><strong>Search terms</strong></p>${copy(searchTerms.join(", "))}` : ""}
         <p><strong>Reason for review</strong></p>${copy(item.reason || routeNote)}
+        ${gapList(item.evidence_gaps, "proposal-blockers")}
         ${item.kind === "article_miss" && item.reference_article ? citation(item.reference_article) : ""}
       </section>
     </div>
   </div>
   <div class="content"><h4 class="section-title">Revision history</h4>${revisionList}</div>${decisionList}`;
+}
+
+function reviewAction(action) {
+  return {
+    request_evidence: "Requested evidence",
+    return_to_analyst: "Returned to analyst",
+    resubmitted: "Resubmitted with evidence",
+    edited: "Edited draft",
+    approved: "Approved and published",
+    rejected: "Rejected draft",
+    retired: "Retired article"
+  }[action] ?? action;
+}
+
+function draftHistory(draft, label) {
+  return `<div class="evidence-card spaced"><h4>${esc(label)}</h4><p><strong>${esc(draft.title)}</strong></p>
+    ${copy(draft.steps)}${draft.applicability ? copy(draft.applicability) : ""}</div>`;
 }
 
 function renderKnowledge() {
@@ -453,15 +600,15 @@ function renderKnowledge() {
   const current = items.find(item => item.id === currentProposal || item.key === currentProposal) ?? items[0];
   currentProposal = current?.id;
   const count = items.filter(item => item.active_revision).length;
-  const queued = items.filter(item => item.draft || item.status === "draft").length;
-  const list = items.map(item => {
-    const title = item.draft?.title || item.revisions.find(entry => entry.number === item.active_revision)?.title || last(item.revisions)?.title || item.title;
-    return `<a href="${href("knowledge", item.id)}" class="list-item" aria-current="${item.id === currentProposal}" data-testid="proposal-link"><strong>${esc(title)}</strong><small>${esc(proposalLabel(item))} · ${esc(item.source_key)}</small></a>`;
-  }).join("");
+  const queue = items.filter(item => item.draft || item.status === "draft" || awaitsAnalyst(item));
+  const queued = queue.filter(item => !awaitsAnalyst(item)).length;
+  const waiting = queue.length - queued;
+  const archive = items.filter(item => !queue.includes(item));
+  const queueCards = entries => entries.map(item => reviewQueueItem(item, item.id === currentProposal)).join("");
   return `<section class="surface">
     ${workspaceHeader("knowledge", `Reviewer view · ${esc(state.actors.reviewer)}`, button("Run review now", "review-run", "primary", "review-run"))}
     <div class="review-overview">
-      <div class="pills">${pill(`${count} published`, count ? "green" : "")}${pill(`${queued} awaiting review`, queued ? "amber" : "")}</div>
+      <div class="pills">${pill(`${count} published`, count ? "green" : "")}${pill(`${queued} awaiting review`, queued ? "amber" : "")}${waiting ? pill(`${waiting} with analyst`, "blue") : ""}</div>
       <p data-testid="review-last-run">${esc(runSummary(schedule.last_run))}${schedule.last_run?.at ? ` · ${timestamp(schedule.last_run.at)}` : ""}</p>
     </div>
     <details class="schedule-details"${scheduleOpen ? " open" : ""}>
@@ -474,7 +621,11 @@ function renderKnowledge() {
       </form></div>
     </details>
     <div class="workspace-layout">
-      <aside class="workspace-list"><h3>Review and article history</h3><div class="list-items">${list || '<p class="list-empty">No proposals to review.</p>'}</div></aside>
+      <aside class="workspace-list">
+        <h3>Reviewer queue</h3>
+        <div class="list-items" data-testid="review-queue">${queueCards(queue) || '<p class="list-empty">No proposals awaiting work.</p>'}</div>
+        ${archive.length ? `<h3>Article history</h3><div class="list-items">${queueCards(archive)}</div>` : ""}
+      </aside>
       <div class="workspace-detail">${current ? proposalDetails(current, revision) : '<div class="content"><div class="empty-message"><h3>Find reusable fixes</h3><p>Run a review to find resolved tickets previously handed from Dottie to an analyst, including fixes nobody flagged.</p></div></div>'}</div>
     </div>
   </section>`;
@@ -504,11 +655,14 @@ function renderSources() {
     ${sourcesError ? `<div class="actions spaced">${button("Retry", "source-load", "", "source-retry")}</div>` : ""}
   </div></section>`;
   const guide = sources.guide || {};
+  const allowLive = guide.live_enabled !== false;
+  const localSnapshot = guide.source === "snapshot";
+  const snapshotLabel = guide.source_version ? `Local guide snapshot · v${String(guide.source_version).replace(/^v/i, "")}` : "Local guide snapshot";
   const signInUrl = guide.can_sign_in ? (guide.sign_in_path || "/api/sources/oauth/start") : "";
   const signIn = signInUrl.startsWith("/api/") && !signInUrl.startsWith("//")
     ? `<a class="button primary" href="${esc(signInUrl)}" data-testid="source-sign-in">Connect Google Sheets</a>` : "";
   const verified = guide.connected && guide.last_access?.status === "ok";
-  const connection = verified ? "Guide access verified"
+  const connection = localSnapshot ? snapshotLabel : verified ? "Guide access verified"
     : guide.connected ? "Signed in · check access"
       : guide.configured ? "Google sign-in needed" : "Guide Sheet unavailable";
   return `<section class="surface">
@@ -519,7 +673,7 @@ function renderSources() {
         <dl class="evidence"><dt>Database path</dt><dd class="source-value" data-testid="source-storage-path">${esc(sources.storage_path)}</dd></dl>
       </section>
       <section class="source-card">
-        <div class="detail-head"><div><h3>Routing guide</h3><p>Assignment rules for local handoffs</p></div><span data-testid="source-connection">${pill(connection, verified ? "green" : "amber")}</span></div>
+        <div class="detail-head"><div><h3>Routing guide</h3><p>Assignment rules for local handoffs</p></div><span data-testid="source-connection">${pill(connection, localSnapshot ? "blue" : verified ? "green" : "amber")}</span></div>
         <dl class="evidence">
           <dt>Guide Sheet</dt><dd class="source-value">${sourceLink(guide.sheet_url, "docs.google.com", "Open the private demo Sheet", "source-sheet-link")}</dd>
           ${guide.tab ? `<dt>Tab</dt><dd>${esc(guide.tab)}</dd>` : ""}
@@ -527,19 +681,20 @@ function renderSources() {
           ${guide.source_version ? `<dt>Guide version</dt><dd>${esc(guide.source_version)}</dd>` : ""}
           ${guide.snapshot_path ? `<dt>Local snapshot</dt><dd class="source-value" data-testid="source-snapshot-path">${esc(guide.snapshot_path)}</dd>` : ""}
           ${guide.downloaded_at ? `<dt>Snapshot saved</dt><dd>${timestamp(guide.downloaded_at, true)}</dd>` : ""}
-          <dt>Last access</dt><dd data-testid="source-last-access">${accessStatus(guide.last_access)}</dd>
+          ${guide.last_routing ? `<dt>Last routing lookup</dt><dd data-testid="source-last-routing">${accessStatus(guide.last_routing)}</dd>` : ""}
+          ${allowLive ? `<dt>Last Sheet access</dt><dd data-testid="source-last-access">${accessStatus(guide.last_access)}</dd>` : ""}
           ${guide.guide_error ? `<dt>Access detail</dt><dd class="copy" data-testid="source-error">${esc(guide.guide_error)}</dd>` : ""}
         </dl>
         <div class="actions spaced">
-          ${guide.configured ? button("Check guide access", "source-check", "", "source-check") : ""}
-          ${guide.connected ? button("Verify Sheet routing", "source-verify", "", "source-verify", 'aria-describedby="source-verify-description"') : ""}
-          ${!verified ? signIn : ""}
+          ${allowLive && guide.configured ? button("Check guide access", "source-check", "", "source-check") : ""}
+          ${allowLive && guide.connected ? button("Verify Sheet routing", "source-verify", "", "source-verify", 'aria-describedby="source-verify-description"') : ""}
+          ${allowLive && !verified ? signIn : ""}
         </div>
-        ${guide.connected ? '<p class="small spaced" id="source-verify-description">Runs an isolated check with a temporary fictional row in the demo Sheet.</p>' : ""}
-        ${!verified && guide.sign_in_help ? `<p class="small copy spaced" data-testid="source-sign-in-help">${esc(guide.sign_in_help)}</p>` : ""}
+        ${allowLive && guide.connected ? '<p class="small spaced" id="source-verify-description">Runs an isolated check with a temporary fictional row in the demo Sheet.</p>' : ""}
+        ${allowLive && !verified && guide.sign_in_help ? `<p class="small copy spaced" data-testid="source-sign-in-help">${esc(guide.sign_in_help)}</p>` : ""}
       </section>
     </div>
-    <details class="source-import"${sourceImportOpen ? " open" : ""}>
+    ${allowLive ? `<details class="source-import"${sourceImportOpen ? " open" : ""}>
       <summary>Paste or import routing rows</summary>
       <form class="fields spaced" data-form="source-import">
         <p class="small">${esc(guide.import_help || "Paste TSV, CSV, or HTML routing rows from the approved guide, or choose an exported file. Import appends new rows to the private demo Sheet and preserves existing rows.")}</p>
@@ -548,18 +703,22 @@ function renderSources() {
 ${esc(sourceImportText)}</textarea></label>
         <div class="actions"><button class="button primary" type="submit" data-testid="source-import">Import routing rows</button></div>
       </form>
-    </details>
+    </details>` : ""}
   </section>`;
 }
 
 async function loadSources() {
   if (loadingSources) return;
   loadingSources = true;
+  const mode = workspaceId;
   try {
-    sources = await api("sources");
-    sourcesError = undefined;
+    const status = await api("sources");
+    if (mode === workspaceId) {
+      sources = status;
+      sourcesError = undefined;
+    }
   } catch (error) {
-    sourcesError = error.message;
+    if (mode === workspaceId) sourcesError = error.message;
   } finally {
     loadingSources = false;
     if (route().view === "sources") render();
@@ -572,6 +731,13 @@ function render() {
   const selected = document.activeElement;
   const testId = workspace.contains(selected) ? selected?.dataset?.testid : "";
   document.querySelector("#breadcrumb-current").textContent = names[view];
+  const mode = document.querySelector("#demo-mode");
+  mode.textContent = workspaceId ? "Clean walkthrough" : "Rehearsal";
+  mode.hidden = false;
+  mode.classList.toggle("blue", Boolean(workspaceId));
+  for (const [control, hide] of [["walkthrough-start", Boolean(workspaceId)], ["walkthrough-return", !workspaceId], ["reset-open", false]]) {
+    document.querySelector(`[data-action="${control}"]`).hidden = hide;
+  }
   for (const link of document.querySelectorAll(".nav a, .utility-link")) {
     if (link.getAttribute("href") === `#${view}`) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -611,6 +777,7 @@ function renderRoute() {
   if (view === "knowledge") {
     if (id) currentProposal = id;
     editingProposal = undefined;
+    requestingEvidence = undefined;
   }
   setNotice();
   render();
@@ -625,6 +792,29 @@ function navigate(view, id, {replace = false} = {}) {
   if (view === "knowledge") currentProposal = id;
 }
 
+function clearSelections() {
+  currentThread = currentTicket = currentProposal = editingProposal = requestingEvidence = recentAnswer = pendingSchedule = undefined;
+  creatingTicket = scheduleOpen = false;
+  navigate("slack", undefined, {replace: true});
+}
+
+async function changeWorkspace(id, nextState) {
+  const previous = workspaceId;
+  workspaceId = id;
+  try {
+    state = nextState ?? await api("state");
+  } catch (error) {
+    workspaceId = previous;
+    throw error;
+  }
+  if (id) sessionStorage.setItem(workspaceStorageKey, id);
+  else sessionStorage.removeItem(workspaceStorageKey);
+  sources = sourcesError = undefined;
+  sourceImportText = "";
+  sourceImportOpen = false;
+  clearSelections();
+}
+
 function showDialog(type, diagnostic = undefined) {
   modalType = type;
   selectedDiagnostic = diagnostic;
@@ -633,9 +823,10 @@ function showDialog(type, diagnostic = undefined) {
     modal.showModal();
     void checkModel();
   } else {
-    modal.innerHTML = `<h2 id="modal-title">Reset demo data?</h2>
-      <p>The demo saves a copy of the current database before restoring the fictional starting ticket and schedule.</p>
-      <div class="actions">${button("Cancel", "modal-close", "", "", "autofocus")}${button("Reset demo data", "reset-confirm", "danger", "reset-confirm")}</div>`;
+    const target = workspaceId ? "walkthrough" : "rehearsal";
+    modal.innerHTML = `<h2 id="modal-title">Reset ${target} data?</h2>
+      <p>The demo saves a database copy before restoring the fictional starting ticket and schedule in this ${target}.</p>
+      <div class="actions">${button("Cancel", "modal-close", "", "", "autofocus")}${button(`Reset ${target} data`, "reset-confirm", "danger", "reset-confirm")}</div>`;
     modal.showModal();
   }
 }
@@ -668,11 +859,16 @@ async function perform(operation, {pending = "Updating local demo…", success =
 function rememberAnswer(answer) {
   if (!answer) return;
   recentAnswer = answer;
-  void checkModel();
+  if (answer.model_status !== "not_needed") void checkModel();
 }
 
 function handleAction(action, element) {
   if (action === "model-open") return showDialog("model");
+  if (action === "slack-diagnostics") {
+    const thread = state.slack_threads.find(item => item.id === currentThread);
+    const answer = thread?.messages.find(item => item.id === element.dataset.id)?.answer;
+    return showDialog("model", {key: "Slack", answer});
+  }
   if (action === "jira-diagnostics") {
     const ticket = state.tickets.find(item => item.key === currentTicket);
     return showDialog("model", {key: ticket?.key, answer: ticket?.suggestion, attempts: ticket?.model_requests});
@@ -682,6 +878,13 @@ function handleAction(action, element) {
   if (action === "modal-close") return modal.close();
   if (busy || !state) return;
   switch (action) {
+    case "walkthrough-start":
+      return perform(async () => {
+        const result = await api("walkthrough/start", {});
+        await changeWorkspace(result.workspace_id, result.state);
+      }, {success: "Clean walkthrough started with fictional records and a paused review schedule."});
+    case "walkthrough-return":
+      return perform(() => changeWorkspace(""), {success: "Rehearsal reopened."});
     case "slack-new":
       return perform(async () => {
         const result = accept(await api("slack/thread", {}));
@@ -707,13 +910,14 @@ function handleAction(action, element) {
           : "The Sheet routing check did not pass."
       });
     case "slack-handoff":
-      return perform(async () => accept(await api("slack/handoff", {thread_id: currentThread})), {
-        success: result => `IT help requested in ${result.ticket.key}.`
+      return perform(async () => accept(await api("slack/handoff", {thread_id: currentThread, message_id: element.dataset.id})), {
+        success: result => `IT help requested in ${result.ticket.key}.`,
+        focus: `[data-in-reply-to="${CSS.escape(element.dataset.id)}"] [data-testid="slack-ticket"] a`
       });
     case "slack-retry":
       return perform(async () => {
         const result = accept(await api("slack/retry", {thread_id: currentThread, message_id: element.dataset.id}));
-        rememberAnswer(last(result.thread.messages.filter(message => message.answer))?.answer);
+        rememberAnswer(result.thread.messages.find(message => message.id === element.dataset.id)?.answer);
       }, {pending: "Retrying this Slack message…"});
     case "jira-new":
       creatingTicket = true;
@@ -757,6 +961,17 @@ function handleAction(action, element) {
       render();
       workspace.querySelector('[data-testid="proposal-edit"]')?.focus();
       break;
+    case "proposal-request-evidence":
+    case "proposal-return":
+      requestingEvidence = {id: currentProposal, action: action === "proposal-return" ? "return_to_analyst" : "request_evidence"};
+      render();
+      workspace.querySelector('[data-testid="proposal-evidence-request-notes"]')?.focus();
+      break;
+    case "proposal-evidence-cancel":
+      requestingEvidence = undefined;
+      render();
+      workspace.querySelector('[data-testid="proposal-request-evidence"]')?.focus();
+      break;
     case "proposal-reject":
       return perform(async () => accept(await api("review/reject", {id: currentProposal})), {success: "Draft rejected."});
     case "proposal-publish":
@@ -771,10 +986,8 @@ function handleAction(action, element) {
       modal.close();
       return perform(async () => {
         accept(await api("reset", {}));
-        currentTicket = currentProposal = editingProposal = recentAnswer = pendingSchedule = undefined;
-        creatingTicket = scheduleOpen = false;
-        navigate("slack", undefined, {replace: true});
-      }, {success: "Demo data reset."});
+        clearSelections();
+      }, {success: workspaceId ? "Walkthrough data reset." : "Rehearsal data reset."});
   }
 }
 
@@ -819,6 +1032,10 @@ function handleForm(form) {
       return perform(async () => accept(await api("jira/resolve", {...values, key: currentTicket})), {
         success: "Resolution recorded on the local ticket."
       });
+    case "jira-resubmit":
+      return perform(async () => accept(await api("jira/resubmit", {
+        ...values, key: currentTicket, proposal_id: form.dataset.proposal
+      })), {success: "Evidence saved to this ticket and resubmitted to the reviewer."});
     case "review-schedule":
       return perform(async () => {
         const result = accept(await api("review/schedule", {enabled: values.enabled === "on", interval_seconds: Number(values.interval_seconds)}));
@@ -834,6 +1051,12 @@ function handleForm(form) {
         navigate("knowledge", result.proposal.id, {replace: true});
         return result;
       }, {success: "Draft saved. Approval is required to use the edit in Dottie."});
+    case "proposal-request-evidence":
+      return perform(async () => {
+        const result = accept(await api("review/request-evidence", {...values, id: currentProposal, action: requestingEvidence.action}));
+        requestingEvidence = undefined;
+        return result;
+      }, {success: "The analyst can add the requested evidence on the source Jira ticket."});
   }
 }
 
@@ -851,7 +1074,7 @@ async function refreshReview() {
       state = update;
       refreshNeeded = true;
     }
-    if (refreshNeeded && !editingProposal && !formHasFocus()) {
+    if (refreshNeeded && !editingProposal && !requestingEvidence && !formHasFocus()) {
       refreshNeeded = false;
       render();
     }
@@ -869,7 +1092,21 @@ document.addEventListener("click", event => {
   }
   const target = event.target.closest("[data-action]");
   if (modal.open && event.target.closest("dialog a")) modal.close();
-  if (target) void handleAction(target.dataset.action, target);
+  if (target) {
+    void handleAction(target.dataset.action, target);
+    return;
+  }
+  const link = event.target.closest('a[href^="#"]');
+  const hash = link?.getAttribute("href");
+  if (hash && /^#(?:slack|jira|knowledge|sources)(?:\/|$)/.test(hash)
+      && !event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey
+      && !event.shiftKey && !event.altKey) {
+    event.preventDefault();
+    if (location.hash !== hash) {
+      history.pushState(null, "", hash);
+      renderRoute();
+    }
+  }
 });
 document.addEventListener("submit", event => {
   if (!event.target.dataset.form) return;
@@ -891,7 +1128,14 @@ document.addEventListener("change", async event => {
 window.addEventListener("hashchange", renderRoute);
 
 try {
-  state = await api("state");
+  try {
+    state = await api("state");
+  } catch (error) {
+    if (!workspaceId || error.status !== 404) throw error;
+    workspaceId = "";
+    sessionStorage.removeItem(workspaceStorageKey);
+    state = await api("state");
+  }
   renderRoute();
 } catch (error) {
   workspace.innerHTML = '<div class="surface loading">The local demo state could not be loaded. Refresh to try again.</div>';

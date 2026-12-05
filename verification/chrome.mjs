@@ -31,11 +31,11 @@ export async function freePort() {
   return port;
 }
 
-export async function request(base, route, payload) {
-  const options = { signal: AbortSignal.timeout(4000) };
+export async function request(base, route, payload, headers = {}) {
+  const options = { signal: AbortSignal.timeout(4000), headers };
   if (payload !== undefined) {
     Object.assign(options, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
     });
   }
   const response = await fetch(base + route, options);

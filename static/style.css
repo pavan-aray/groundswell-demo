@@ -200,10 +200,23 @@ dl.evidence { display: grid; grid-template-columns: minmax(100px, .32fr) minmax(
 .replies { display: grid; gap: 7px; }
 .review-overview { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 16px; border-bottom: 1px solid var(--faint); }
 .review-overview p { color: var(--muted); font-size: 12px; }
+.review-queue-item { display: grid; gap: 5px; align-content: start; min-width: 0; padding: 9px; border: 1px solid var(--faint); border-radius: 8px; background: white; overflow-wrap: anywhere; }
+.review-queue-item.selected { border-color: #b7cbf3; background: #f0f5ff; }
+.queue-proposal { display: grid; color: var(--ink); text-decoration: none; line-height: 1.35; }
+.queue-proposal:hover strong { color: var(--primary); text-decoration: underline; }
+.queue-proposal strong { font-size: 13px; }
+.queue-proposal small { color: var(--muted); font-size: 11px; }
+.queue-meta { margin-top: 1px; }
+.queue-gaps, .review-gaps ul { margin: 2px 0 0; padding-left: 16px; }
+.queue-gaps { color: #774407; font-size: 11px; line-height: 1.35; }
+.review-gaps { margin-top: 8px; padding: 8px 9px; border: 1px solid #efd9af; border-radius: 7px; background: #fff8e9; color: #5e400f; font-size: 12px; }
+.review-gaps li + li { margin-top: 5px; }
+.review-gaps li > span { font-weight: 650; }
+.support-contact { background: #f8fafd; }
 .schedule-details { border-bottom: 1px solid var(--faint); }
 .schedule-details summary { cursor: pointer; padding: 8px 16px; color: #2d466e; font-size: 12px; font-weight: 650; }
 .schedule-details > div { padding: 0 16px 10px; }
-.proposal-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+.proposal-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 10px; }
 .evidence-card { display: grid; gap: 6px; align-content: start; min-width: 0; padding: 10px 11px; border: 1px solid var(--faint); border-radius: 8px; background: #f8fafd; }
 .evidence-card h4 { font-size: 12px; }
 .evidence-card p { font-size: 12px; }
@@ -250,7 +263,8 @@ dialog dl { margin-top: 13px !important; }
 }
 @media (max-width: 435px) {
   .intro h1 { font-size: 27px; }
-  .breadcrumb > span { display: none; }
+  .breadcrumb { flex-wrap: wrap; gap: 2px 5px; }
+  .breadcrumb > span:not(.mode-status) { display: none; }
   .workspace-head, .content { padding-inline: 12px; }
   .proposal-columns, .field-group { grid-template-columns: 1fr; }
   .right-actions { max-width: 135px; }

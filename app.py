@@ -4,12 +4,13 @@ import argparse
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Lock, Thread
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
@@ -32,9 +33,11 @@ ROUTES = {
     "/api/jira/send": "jira_send",
     "/api/jira/resolve": "jira_resolve",
     "/api/jira/flag": "jira_flag",
+    "/api/jira/resubmit": "jira_resubmit",
     "/api/review/run": "review_run",
     "/api/review/schedule": "review_schedule",
     "/api/review/edit": "review_edit",
+    "/api/review/request-evidence": "review_request_evidence",
     "/api/review/reject": "review_reject",
     "/api/review/approve": "review_approve",
     "/api/review/retire": "review_retire",
@@ -42,19 +45,74 @@ ROUTES = {
 }
 
 
-def handler_for(demo, port):
+class Walkthroughs:
+    def __init__(self, rehearsal):
+        self.rehearsal = rehearsal
+        self.directory = rehearsal.store.path.parent / "walkthroughs"
+        self.active = {}
+        self.lock = Lock()
+
+    def start(self):
+        workspace_id = uuid4().hex
+        with self.lock:
+            directory = self.directory / workspace_id
+            directory.mkdir(parents=True, exist_ok=False)
+            walkthrough = self.open(workspace_id, directory)
+        return {"workspace_id": workspace_id, "state": walkthrough.state()}
+
+    def select(self, workspace_id):
+        if workspace_id is None:
+            return self.rehearsal
+        if not re.fullmatch(r"[a-f0-9]{32}", workspace_id):
+            raise DemoError("The walkthrough could not be found. Return to rehearsal to continue.", 404)
+        with self.lock:
+            if workspace_id in self.active:
+                return self.active[workspace_id]
+            directory = self.directory / workspace_id
+            if directory.resolve().parent != self.directory.resolve() or not (directory / "demo.sqlite3").is_file():
+                raise DemoError("The walkthrough could not be found. Return to rehearsal to continue.", 404)
+            return self.open(workspace_id, directory)
+
+    def open(self, workspace_id, directory):
+        from routing import SheetRouter
+        source = self.rehearsal.router
+        route = SheetRouter(directory / "routing", enable_live=False, snapshot_dir=source.snapshot_dir) if source else None
+        demo = Demo(Store(directory / "demo.sqlite3", start_paused=True), self.rehearsal.dottie, route)
+        self.active[workspace_id] = demo
+        Thread(target=demo.review_loop, name="walkthrough-review", daemon=True).start()
+        return demo
+
+    def stop(self):
+        with self.lock:
+            demos = list(self.active.values())
+        for demo in demos:
+            demo.stop()
+
+
+def handler_for(demo, port, walkthroughs=None):
+    walkthroughs = walkthroughs or Walkthroughs(demo)
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     if port == 80:
         allowed_hosts |= {"127.0.0.1", "localhost"}
     allowed_origins = {"http://" + host for host in allowed_hosts}
 
     class Handler(BaseHTTPRequestHandler):
+        def select_workspace(self):
+            workspace_id = self.headers.get("X-Groundswell-Workspace")
+            try:
+                self.demo = walkthroughs.select(workspace_id)
+            except DemoError as error:
+                self.json({"error": str(error)}, error.status)
+                return False
+            self.workspace_kind = "walkthrough" if workspace_id else "rehearsal"
+            return True
+
         def sources(self):
-            guide = demo.router.status() if demo.router else {
+            guide = self.demo.router.status() if self.demo.router else {
                 "configured": False, "connected": False,
                 "guide_error": "Google Sheets is disabled for this isolated device test.",
             }
-            return {"storage_path": str(demo.store.path), "guide": guide}
+            return {"storage_path": str(self.demo.store.path), "guide": guide, "workspace": self.workspace_kind}
 
         def redirect(self, location):
             self.send_response(303)
@@ -98,25 +156,27 @@ def handler_for(demo, port):
                 return
             address = urlsplit(self.path)
             path = address.path
+            if path.startswith("/api/") and not self.select_workspace():
+                return
             if path == "/api/state":
-                self.json(demo.state())
+                self.json(self.demo.state())
                 return
             if path == "/api/model":
-                self.json(demo.dottie.health())
+                self.json(self.demo.dottie.health())
                 return
             if path == "/api/sources":
                 self.json(self.sources())
                 return
             if path in {"/api/sources/oauth/start", "/api/sources/oauth/callback", "/api/routing/oauth/callback"}:
-                if not demo.router:
+                if not self.demo.router:
                     self.json({"error": "Google Sheets is disabled for this instance."}, 409)
                     return
                 base_url = f"http://{self.headers['Host']}"
                 try:
                     if path.endswith("/start"):
-                        self.redirect(demo.router.start_sign_in(base_url))
+                        self.redirect(self.demo.router.start_sign_in(base_url))
                     else:
-                        demo.router.finish_sign_in(base_url, parse_qs(address.query))
+                        self.demo.router.finish_sign_in(base_url, parse_qs(address.query))
                         self.redirect("/#sources")
                 except (ValueError, RuntimeError, OSError) as error:
                     self.json({"error": str(error)}, 409)
@@ -139,11 +199,13 @@ def handler_for(demo, port):
             path = urlsplit(self.path).path
             route = ROUTES.get(path)
             routes_for_sources = {"/api/sources/check", "/api/sources/import", "/api/sources/verify"}
-            if route is None and path not in routes_for_sources:
+            if route is None and path not in routes_for_sources and path != "/api/walkthrough/start":
                 self.json({"error": "This local action could not be found."}, 404)
                 return
             if self.headers.get_content_type() != "application/json":
                 self.json({"error": "Send the local action as JSON."}, 415)
+                return
+            if path != "/api/walkthrough/start" and not self.select_workspace():
                 return
             try:
                 size = int(self.headers.get("Content-Length", 0))
@@ -157,23 +219,25 @@ def handler_for(demo, port):
                 self.json({"error": "The local action needs a valid JSON object."}, 400)
                 return
             try:
-                if route:
-                    result = getattr(demo, route)(body)
+                if path == "/api/walkthrough/start":
+                    result = walkthroughs.start()
+                elif route:
+                    result = getattr(self.demo, route)(body)
                 elif path == "/api/sources/check":
-                    if demo.router:
-                        demo.router.verify_connection()
+                    if self.demo.router:
+                        self.demo.router.verify_connection()
                     result = {"sources": self.sources()}
                 elif path == "/api/sources/verify":
-                    if not demo.router:
+                    if not self.demo.router:
                         raise DemoError("Google Sheets is disabled for this isolated app.", 409)
-                    result = {"result": verify_sheet_handoffs(demo), "sources": self.sources()}
+                    result = {"result": verify_sheet_handoffs(self.demo), "sources": self.sources()}
                 else:
-                    if not demo.router:
+                    if not self.demo.router:
                         raise DemoError("Google Sheets is disabled for this isolated app.", 409)
                     text = body.get("text")
                     if not isinstance(text, str) or not text.strip():
                         raise DemoError("Paste or upload the guide text before importing.")
-                    result = {"result": demo.router.import_text(text), "sources": self.sources()}
+                    result = {"result": self.demo.router.import_text(text), "sources": self.sources()}
                 self.json(result)
             except DemoError as error:
                 self.json({"error": str(error)}, error.status)
@@ -248,7 +312,7 @@ def main():
     parser.add_argument("--ollama-url", help="Use this loopback Ollama endpoint without starting a helper.")
     parser.add_argument("--model-timeout", type=float, default=30, help="Seconds to wait for a local inference.")
     parser.add_argument("--routing-dir", type=Path, help="Use a designated routing configuration inside this demo.")
-    parser.add_argument("--no-sheet", action="store_true", help="Disable Google Sheets for an isolated fictional test.")
+    parser.add_argument("--no-sheet", action="store_true", help="Use just the downloaded routing snapshot.")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not 0.1 <= args.model_timeout <= 300:
         parser.error("Provide a valid TCP port and model timeout of 0.1 to 300 seconds.")
@@ -263,16 +327,18 @@ def main():
     state_dir.mkdir(parents=True, exist_ok=True)
     store = Store(state_dir / "demo.sqlite3")
     dottie, process = local_dottie(args.ollama_url, args.model_timeout)
-    router = None
-    if not args.no_sheet and (state_dir == ROOT / "state" or args.routing_dir):
-        from routing import SheetRouter
-        routing_dir = (ROOT / (args.routing_dir or Path("routing-data"))).resolve()
-        if routing_dir == ROOT or not routing_dir.is_relative_to(ROOT) or routing_dir.is_relative_to(STATIC):
-            parser.error("The routing directory must be a separate subdirectory of this demo.")
-        router = SheetRouter(routing_dir)
+    from routing import SheetRouter
+    default_routing = ROOT / "routing-data"
+    live = not args.no_sheet and (state_dir == ROOT / "state" or args.routing_dir is not None)
+    routing_dir = (ROOT / args.routing_dir).resolve() if args.routing_dir else default_routing
+    if routing_dir == ROOT or not routing_dir.is_relative_to(ROOT) or routing_dir.is_relative_to(STATIC):
+        parser.error("The routing directory must be a separate subdirectory of this demo.")
+    snapshot_dir = routing_dir if (routing_dir / "guide-source.json").is_file() else default_routing
+    router = SheetRouter(routing_dir, enable_live=live, snapshot_dir=snapshot_dir)
     demo = Demo(store, dottie, router)
+    walkthroughs = Walkthroughs(demo)
     try:
-        with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(demo, args.port)) as server:
+        with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(demo, args.port, walkthroughs)) as server:
             Thread(target=demo.review_loop, name="knowledge-review", daemon=True).start()
             print(f"Groundswell support demo · http://127.0.0.1:{args.port}", flush=True)
             print(f"Fictional state · {state_dir}", flush=True)
@@ -281,6 +347,7 @@ def main():
         print("Local demo stopped.")
     finally:
         demo.stop()
+        walkthroughs.stop()
         if process is not None and process.poll() is None:
             process.terminate()
             try:

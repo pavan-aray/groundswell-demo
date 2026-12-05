@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { freePort, launchApp, launchChrome, request, until } from './chrome.mjs';
 import { assertMissing, conversation, flaggedLearning, scheduledLearning } from './workflows.mjs';
+import { reviewer, routingAndClock, walkthrough } from './v3.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const runDirectory = join(root, 'verification', 'runs', `workflow-${Date.now()}`);
@@ -45,7 +46,7 @@ function inference(channel, question, answer, record) {
   const result = { channel, question, kind: answer.kind, intent: answer.intent, topic: answer.topic,
     elapsedMs: answer.elapsed_ms, loadMs: answer.load_ms, inferenceMs: answer.inference_ms, browserMs: record.durationMs,
     article: answer.article, modelStatus: answer.model_status, matchStatus: answer.match_status,
-    requestId: answer.request_id };
+    requestId: answer.request_id, recognition: answer.recognition };
   report.inferences.push(result);
   const resultTiming = Number.isInteger(answer.elapsed_ms) ? `${answer.elapsed_ms} ms` : answer.model_status;
   console.log(`CALL  ${channel} ${JSON.stringify(question)} → ${answer.kind} (${resultTiming})`);
@@ -281,6 +282,8 @@ async function runCase(name, test) {
     browser = await launchChrome(root, directory);
     report.browser ??= await browser.evaluate('navigator.userAgent');
     await browser.navigate(`${control.app.base}/`);
+    await until(() => browser.evaluate("Boolean(document.querySelector('.nav a[aria-current=\"page\"]'))"),
+      'the browser workspace to finish initializing');
     await test(browser, control);
     assert.deepEqual(browser.exceptions, []);
   } catch (error) {
@@ -303,7 +306,7 @@ async function runCase(name, test) {
   }
 }
 
-if (!requestedCases.length || requestedCases.some(name => ['acceptance', 'timer', 'conversation', 'outage'].includes(name))) {
+if (!requestedCases.length || requestedCases.some(name => name !== 'timeout')) {
   const tags = await request(ollamaUrl, '/api/tags');
   assert.ok(tags.models.some(model => (model.name || model.model) === 'qwen3:1.7b'), 'Qwen3 1.7B must be available');
 }
@@ -314,7 +317,9 @@ const withHelpers = test => (browser, control) => test(browser, control, helpers
 const workflows = {
   acceptance: withHelpers(flaggedLearning), timer: withHelpers(scheduledLearning),
   conversation: withHelpers(conversation), outage, timeout,
+  'routing-clock': withHelpers(routingAndClock), reviewer: withHelpers(reviewer), walkthrough: withHelpers(walkthrough),
 };
+for (const caseName of requestedCases) assert.ok(Object.hasOwn(workflows, caseName), `Unknown verification case ${caseName}`);
 for (const [name, test] of Object.entries(workflows)) {
   try {
     await runCase(name, test);

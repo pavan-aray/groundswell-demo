@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from dottie import DottieUnavailable
 from fixtures import ACTORS, ROUTING, initial_state
+from review_workflow import WAITING_FOR_ANALYST, evidence_gaps, review_status
 from support import (
     APPLICATIONS, FAILED_STEP, GROUNDSWELL, application_name, explicit_topic, normalized,
     proposal_title, request_context, request_type, resolution_topic, search_terms,
@@ -35,14 +36,18 @@ def stamp(value=None):
     return (value or now()).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def seed():
+def seed(start_paused=False):
     moment = now()
-    return initial_state(stamp(moment), stamp(moment + timedelta(minutes=15)))
+    data = initial_state(stamp(moment), stamp(moment + timedelta(minutes=15)))
+    if start_paused:
+        data["schedule"].update(enabled=False, next_at=None)
+    return data
 
 
 class Store:
-    def __init__(self, location):
+    def __init__(self, location, *, start_paused=False):
         self.path = location
+        self.start_paused = start_paused
         with self.edit() as data:
             correct_generated_claude_draft(data)
 
@@ -60,7 +65,7 @@ class Store:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("CREATE TABLE IF NOT EXISTS demo (id INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)")
             original = conn.execute("SELECT snapshot FROM demo WHERE id = 1").fetchone()
-            data = json.loads(original[0]) if original else seed()
+            data = json.loads(original[0]) if original else seed(self.start_paused)
             yield data
             snapshot = json.dumps(data, ensure_ascii=False)
             if not original or snapshot != original[0]:
@@ -114,6 +119,21 @@ def correct_generated_claude_draft(data):
 
 
 def public(data, **extra):
+    resolutions = {(ticket["key"], ticket["resolution"]["id"]): ticket["resolution"]
+                   for ticket in data["tickets"] if ticket.get("resolution")}
+    proposals = {}
+    linked = {}
+    for proposal in data["proposals"]:
+        source = (proposal["source_key"], proposal["resolution_id"])
+        status = review_status(proposal)
+        gaps = evidence_gaps(resolutions.get(source), proposal.get("draft")) if proposal.get("draft") else []
+        view = proposal | {
+            "reviewer": proposal.get("reviewer", data["actors"]["reviewer"]),
+            "review_status": status, "evidence_gaps": gaps,
+            "publishable": bool(proposal.get("draft")) and not gaps and status == "awaiting_review",
+        }
+        proposals[proposal["id"]] = view
+        linked[source] = {key: view[key] for key in ("id", "key", "reviewer", "review_status", "evidence_gaps")}
     tickets = []
     for ticket in data["tickets"]:
         suggestion = ticket.get("suggestion")
@@ -127,11 +147,17 @@ def public(data, **extra):
             if suggestion["match_status"] == "no_published_article":
                 suggestion["text"] = "The recorded lookup found no matching published article. Review the request or assign it to the human queue."
             ticket = ticket | {"suggestion": suggestion}
-            if extra.get("ticket", {}).get("key") == ticket["key"]:
-                extra["ticket"] = ticket
+        if ticket.get("resolution"):
+            proposal = linked.get((ticket["key"], ticket["resolution"]["id"]))
+            if proposal:
+                ticket = ticket | {"linked_proposal": proposal}
+        if extra.get("ticket", {}).get("key") == ticket["key"]:
+            extra["ticket"] = ticket
         tickets.append(ticket)
+    if extra.get("proposal"):
+        extra["proposal"] = proposals[extra["proposal"]["id"]]
     state = {key: value for key, value in data.items() if key not in {"generation", "counters"}}
-    return {"state": state | {"tickets": tickets}, **extra}
+    return {"state": state | {"tickets": tickets, "proposals": list(proposals.values())}, **extra}
 
 
 def entry(data, collection, key, field="key"):
@@ -155,6 +181,11 @@ def field(body, name, *, required=True, limit=4000, verbatim=False):
     return value.replace("\r\n", "\n") if verbatim else value.strip()
 
 
+def source_for(data, proposal):
+    return next((ticket for ticket in data["tickets"] if ticket["key"] == proposal["source_key"]
+                 and (ticket.get("resolution") or {}).get("id") == proposal["resolution_id"]), None)
+
+
 def article_for(data, topic):
     if not topic or topic == "unknown":
         return None
@@ -163,11 +194,12 @@ def article_for(data, topic):
         if topic == proposal["topic"] and number is not None:
             revision = next(revision for revision in proposal["revisions"] if revision["number"] == number)
             if revision["retired_at"] is None:
-                source = next((t for t in data["tickets"] if t["key"] == proposal["source_key"]), None)
-                if source:
-                    source_topic = explicit_topic(source["question"])
-                    if source_topic != "unknown" and source_topic != topic:
-                        continue
+                source = source_for(data, proposal)
+                if not source:
+                    continue
+                source_topic = explicit_topic(source["question"])
+                if source_topic != "unknown" and source_topic != topic:
+                    continue
                 return {"key": proposal["key"], "revision": number, "title": revision["title"]}, revision["steps"]
     return None
 
@@ -182,6 +214,7 @@ def give_answer(data, classification, message, channel):
         "intent": classification.get("intent"), "topic": topic, "application": application,
         "request_type": classification.get("request_type", "general inquiry"),
         "model_status": model_status, "match_status": "not_attempted",
+        "recognition": classification.get("recognition", "qwen"),
     }
     if classification.get("error"):
         failure = {
@@ -202,7 +235,7 @@ def give_answer(data, classification, message, channel):
     )
     if intent == "greeting":
         return answer | {"kind": "info", "reason": "", "text": "Hi! How can I help?"}
-    if intent == "clock":
+    if intent == "current_time":
         local = datetime.now().astimezone()
         offset = local.strftime("%z")
         zone = local.tzname() or "local device time"
@@ -265,11 +298,64 @@ def new_ticket(data, question, origin, owner, previous, reason, topic="unknown",
     return ticket
 
 
+def record_resolution(data, ticket, body, resolution_id):
+    kind = field(body, "kind", limit=32)
+    chosen = field(body, "topic", required=False, limit=80)
+    if kind not in RESOLUTION_KINDS:
+        raise DemoError("Choose a valid resolution type.")
+    steps = field(body, "steps", verbatim=True)
+    source_topic = request_context(ticket["question"], ticket.get("slack_context", []), data)
+    steps_topic = explicit_topic(steps)
+    if steps_topic == "okta" and source_topic not in {"okta", "unknown"}:
+        steps_topic = "unknown"
+    topic = resolution_topic(chosen) if chosen else next(
+        (value for value in (source_topic, steps_topic, ticket.get("topic")) if value and value != "unknown"), "unknown")
+    for reported_topic in (source_topic, steps_topic):
+        if reported_topic != "unknown" and topic != "unknown" and reported_topic != topic:
+            raise DemoError("The selected application conflicts with the request or recorded steps. Review the source.", 409)
+    application = application_name(topic, chosen if chosen and topic not in APPLICATIONS and topic != "unknown" else "")
+    return {
+        "id": resolution_id, "steps": steps, "confirmation": field(body, "confirmation", required=False),
+        "kind": kind, "topic": topic, "application": application, "by": data["actors"]["analyst"],
+        "title": field(body, "title", required=False, limit=180) or proposal_title(topic, application, steps, ticket["title"]),
+        "at": stamp(),
+    }
+
+
 def support_answer(thread, employee_message):
     for message in thread["messages"]:
         if message.get("in_reply_to") == employee_message["id"]:
             return message
     return None
+
+
+HANDOFF_KINDS = {"handoff", "unavailable", "clarify"}
+
+
+def support_messages(thread, through=None):
+    for message in thread["messages"]:
+        if message["author"] != "employee":
+            continue
+        reply = support_answer(thread, message)
+        if not small_talk(message["text"]) and (not reply or reply["answer"]["kind"] != "info"):
+            yield message
+        if message["id"] == through:
+            break
+
+
+def contact_hint(answer, decision, channel):
+    if decision and decision["status"] == "contact_only" and answer["kind"] in HANDOFF_KINDS:
+        answer["routing"] = decision
+        answer["text"] = decision["detail"]
+        if (channel == "slack" and decision["rule"]["request_type"] == "access"
+                and decision["contact"]["purpose"] == "support"):
+            answer["text"] = (
+                f"The guide lists a support contact for {decision['rule']['service']}. "
+                "Its provisioning owner field is blank."
+            )
+        if answer["kind"] != "unavailable":
+            answer["kind"] = "handoff"
+    return answer
 
 
 def resolution_details(resolution):
@@ -284,13 +370,6 @@ def resolution_details(resolution):
         return "Scope needs review", "The analyst did not identify an application for this resolution."
     label = application_name(resolution["topic"], resolution.get("application", ""))
     return f"Employees seeking help with {label}.", "The employee confirmed a reusable resolution."
-
-
-def qualify(resolution):
-    return (
-        resolution["kind"] == "reusable" and resolution["topic"] != "unknown"
-        and bool(resolution["steps"].strip()) and bool(resolution["confirmation"].strip())
-    )
 
 
 def find_or_create_proposal(data, ticket, trigger):
@@ -312,9 +391,15 @@ def find_or_create_proposal(data, ticket, trigger):
         "application": label, "search_terms": search_terms(resolution["topic"], label),
         "confirmation": resolution["confirmation"], "applicability": scope, "reason": reason,
         "kind": resolution["kind"], "trigger": trigger, "status": "draft",
-        "publishable": qualify(resolution), "reference_article": ticket["reference_article"],
+        "publishable": not evidence_gaps(resolution), "reference_article": ticket["reference_article"],
         "draft": {"title": title, "steps": resolution["steps"], "applicability": scope},
-        "active_revision": None, "revisions": [], "review_history": [],
+        "active_revision": None, "revisions": [],
+        "reviewer": data["actors"]["reviewer"], "review_status": "awaiting_review",
+        "review_history": [{
+            "action": "Assigned to reviewer",
+            "by": {"flag": data["actors"]["analyst"], "manual": data["actors"]["reviewer"], "timer": "Scheduled review"}[trigger],
+            "at": stamp(), "detail": f"{data['actors']['reviewer']} received this proposal in the local review queue.",
+        }],
     }
     data["proposals"].insert(0, proposal)
     return proposal, True
@@ -349,7 +434,7 @@ class Demo:
     def classify(self, question, history):
         intent = small_talk(question)
         if intent:
-            return {"intent": intent, "model_status": "not_needed"}
+            return {"intent": intent, "model_status": "not_needed", "recognition": "direct"}
         data = self.store.read()
         topic = request_context(question, history, data)
         app = application_name(topic)
@@ -363,6 +448,8 @@ class Demo:
         intent = classification["intent"]
         if FAILED_STEP.search(question):
             intent = "blocked"
+        elif intent == "current_time":
+            topic, app = "unknown", ""
         elif topic == "claude" and normalized(question) in {"i need claude", "need claude", "claude"}:
             intent = "clarify"
         elif (topic == "aam" and question.strip().startswith("(")
@@ -375,16 +462,28 @@ class Demo:
         return classification | {
             "raw_model_topic": classification["topic"], "raw_model_intent": classification["intent"],
             "intent": intent, "topic": topic, "application": app, "model_status": "completed",
-            "request_type": request_type(question, history, intent),
+            "request_type": request_type(question, history, intent) if intent != "current_time" else "general inquiry",
+            "recognition": "qwen",
         }
 
     def routing(self, messages, application, category):
         if self.router:
-            return self.router.decide(messages, application, category)
+            result = self.router.decide(messages, application, category)
+            if result["source"] == "snapshot":
+                return result | {"source_label": f"Local guide snapshot · v{result['source_version']}"}
+            return result
         return {
             "status": "unavailable", "owner": ROUTING["owner"], "rule": None, "at": stamp(),
-            "detail": "Google Sheets is disabled in this isolated demo instance. Demo Service Desk is the simulated fallback.",
+            "detail": "The routing guide is unavailable in this instance. Demo Service Desk is the simulated fallback.",
         }
+
+    def routing_preview(self, classification, context):
+        category = classification.get("request_type")
+        if classification["intent"] in {"greeting", "current_time"}:
+            return None
+        if category in {"access request", "technical problem"}:
+            return self.routing(context, classification.get("application", ""), category)
+        return None
 
     def stop(self):
         self.stopping.set()
@@ -448,20 +547,16 @@ class Demo:
         return self.answer_slack(thread, employee, data["generation"], retry=bool(previous))
 
     def answer_slack(self, thread, employee, generation, retry=False):
-        history = []
-        for message in thread["messages"]:
-            if message["id"] == employee["id"]:
-                break
-            if message["author"] == "employee":
-                history.append(message["text"])
+        history = [msg["text"] for msg in support_messages(thread, employee["id"]) if msg["id"] != employee["id"]]
         classification = self.classify(employee["text"], history)
+        decision = self.routing_preview(classification, [*history[-3:], employee["text"]])
         with self.store.edit() as data:
             assert_generation(data, generation)
             thread = entry(data, "slack_threads", thread["id"], "id")
             previous = support_answer(thread, employee)
             if previous and (not retry or previous["answer"]["kind"] != "unavailable"):
                 return public(data, thread=thread)
-            answer = give_answer(data, classification, employee["text"], "slack")
+            answer = contact_hint(give_answer(data, classification, employee["text"], "slack"), decision, "slack")
             reply = {
                 "id": previous["id"] if previous else uuid4().hex, "author": "dottie",
                 "text": answer["text"], "answer": answer, "at": stamp(), "in_reply_to": employee["id"],
@@ -474,50 +569,53 @@ class Demo:
         snapshot = self.store.read()
         thread_id = field(body, "thread_id", limit=80)
         thread = entry(snapshot, "slack_threads", thread_id, "id")
-        employee_messages = [message for message in thread["messages"] if message["author"] == "employee"]
-        if not employee_messages:
-            raise DemoError("Send a message before asking for a handoff.")
-        current = employee_messages[-1]
-        reply = support_answer(thread, current)
-        answer = reply["answer"] if reply else None
+        message_id = field(body, "message_id", required=False, limit=128)
+        candidates = []
+        for message in support_messages(thread):
+            reply = support_answer(thread, message)
+            if reply and reply["answer"]["kind"] in HANDOFF_KINDS:
+                candidates.append((message, reply["answer"]))
+        target = next((item for item in reversed(candidates) if not message_id or item[0]["id"] == message_id), None)
+        if not target:
+            raise DemoError("Choose Get IT help on the support request you want to hand off.")
+        current, answer = target
         key = thread["ticket_key"]
         existing = entry(snapshot, "tickets", key) if key else None
-        handoff_kinds = {"handoff", "unavailable", "clarify"}
-        if existing and (existing["status"] == "resolved" or existing.get("slack_event_id") == current["id"]
-                         or not answer or answer["kind"] not in handoff_kinds):
+        context = list(support_messages(thread, current["id"]))
+        if existing and (existing["status"] == "resolved" or
+                         existing.get("slack_event_id") not in {msg["id"] for msg in context[:-1]}):
             return public(snapshot, ticket=existing)
-        if not answer or answer["kind"] not in handoff_kinds:
-            raise DemoError("A handoff is available when a request needs IT help.")
-        messages = [message["text"] for message in employee_messages]
+        messages = [message["text"] for message in context]
         topic = answer.get("topic") or request_context(current["text"], messages[:-1], snapshot)
         application = answer.get("application") or application_name(topic)
         category = answer.get("request_type") or request_type(current["text"], messages[:-1], answer.get("intent"))
         decision = self.routing(messages, application, category)
+        owner = decision["owner"] or ROUTING["owner"]
         with self.store.edit() as data:
             assert_generation(data, snapshot["generation"])
             thread = entry(data, "slack_threads", thread_id, "id")
-            latest = next(message for message in reversed(thread["messages"]) if message["author"] == "employee")
-            if latest["id"] != current["id"]:
-                raise DemoError("A newer message arrived. Review the thread and try the handoff again.", 409)
+            selected = next((message for message in thread["messages"] if message["id"] == current["id"]), None)
+            if not selected or (support_answer(thread, selected) or {}).get("answer") != answer:
+                raise DemoError("The selected request changed. Review the thread and retry its handoff.", 409)
             key = thread["ticket_key"]
             reason = f"{answer['reason']} {decision['detail']}"
             if key:
                 ticket = entry(data, "tickets", key)
-                if ticket["status"] == "resolved" or ticket.get("slack_event_id") == current["id"]:
+                if ticket["status"] == "resolved" or ticket.get("slack_event_id") not in {msg["id"] for msg in context[:-1]}:
                     return public(data, ticket=ticket)
-                if ticket["owner"] != decision["owner"]:
-                    ticket["history"].append(assignment(ticket["owner"], decision["owner"], reason, stamp()))
+                if ticket["owner"] != owner:
+                    ticket["history"].append(assignment(ticket["owner"], owner, reason, stamp()))
             else:
-                first = next((text for text in messages if not small_talk(text)), messages[0])
-                ticket = new_ticket(data, first, "slack", decision["owner"], DOTTIE, reason, topic, category)
+                ticket = new_ticket(data, messages[0], "slack", owner, DOTTIE, reason, topic, category)
                 thread["ticket_key"] = ticket["key"]
             attempted = answer["attempted_step"] or (current["text"] if answer["kind"] == "unavailable" else "")
             ticket.update(
                 attempted_steps=attempted or ticket["attempted_steps"], reason=reason,
                 reference_article=next((m["answer"]["article"] for m in reversed(thread["messages"])
-                                        if "answer" in m and m["answer"]["article"]), None),
+                                        if m.get("in_reply_to") in {item["id"] for item in context} and m["answer"]["article"]), None),
                 slack_context=messages, slack_event_id=current["id"], latest_question=current["text"],
-                routing=decision, owner=decision["owner"], topic=topic, application=application, request_type=category,
+                slack_event_ids=[*ticket.get("slack_event_ids", []), current["id"]],
+                routing=decision, owner=owner, topic=topic, application=application, request_type=category,
                 title=ticket_title(ticket["question"], application, category),
             )
             return public(data, ticket=ticket)
@@ -550,13 +648,14 @@ class Demo:
 
     def answer_jira(self, ticket, generation, only_if_empty=False):
         classification = self.classify(ticket["question"], [])
+        decision = self.routing_preview(classification, [ticket["question"]])
         with self.store.edit() as data:
             assert_generation(data, generation)
             ticket = entry(data, "tickets", ticket["key"])
             failed = (ticket.get("suggestion") or {}).get("kind") == "unavailable"
             if ticket["status"] != "open" or (ticket["owner"] != DOTTIE and not failed) or (only_if_empty and ticket["suggestion"]):
                 return public(data, ticket=ticket)
-            answer = give_answer(data, classification, ticket["question"], "jira")
+            answer = contact_hint(give_answer(data, classification, ticket["question"], "jira"), decision, "jira")
             ticket["suggestion"] = answer
             ticket.setdefault("model_requests", []).append(answer)
             ticket.update(topic=answer["topic"], application=answer["application"], request_type=answer["request_type"])
@@ -580,14 +679,15 @@ class Demo:
         application = ticket.get("application") or application_name(topic)
         category = ticket.get("request_type") or request_type(ticket["question"], [], suggestion.get("intent"))
         decision = self.routing([ticket["question"]], application, category)
+        owner = decision["owner"] or ROUTING["owner"]
         with self.store.edit() as data:
             assert_generation(data, snapshot["generation"])
             ticket = entry(data, "tickets", key)
             if ticket["owner"] == DOTTIE and ticket["status"] == "open":
                 reason = field(body, "reason", required=False) or ticket["reason"] or "Analyst intervention requested."
                 reason = f"{reason} {decision['detail']}"
-                ticket.update(owner=decision["owner"], reason=reason, routing=decision)
-                ticket["history"].append(assignment(DOTTIE, decision["owner"], reason, stamp()))
+                ticket.update(owner=owner, reason=reason, routing=decision)
+                ticket["history"].append(assignment(DOTTIE, owner, reason, stamp()))
             return public(data, ticket=ticket)
 
     def jira_send(self, body):
@@ -615,32 +715,10 @@ class Demo:
                 raise DemoError("This ticket already has a recorded resolution.", 409)
             if ticket["owner"] == DOTTIE:
                 raise DemoError("Assign this ticket to the human queue before recording a resolution.", 409)
-            kind = field(body, "kind", limit=32)
-            chosen = field(body, "topic", required=False, limit=80)
-            if kind not in RESOLUTION_KINDS:
-                raise DemoError("Choose a valid resolution type and topic.")
-            steps = field(body, "steps", verbatim=True)
-            source_topic = request_context(ticket["question"], [], data)
-            if source_topic == "unknown":
-                source_topic = next((topic for text in ticket.get("slack_context", [])
-                                     if (topic := explicit_topic(text)) != "unknown"), "unknown")
-            steps_topic = explicit_topic(steps)
-            topic = resolution_topic(chosen) if chosen else next(
-                (value for value in (source_topic, steps_topic, ticket.get("topic"))
-                 if value and value != "unknown"), "unknown")
-            for reported_topic in (source_topic, steps_topic):
-                if reported_topic != "unknown" and topic != "unknown" and reported_topic != topic:
-                    raise DemoError("The selected application conflicts with the request or recorded steps. Review the source before resolving.", 409)
-            application = application_name(topic, chosen if chosen and topic not in APPLICATIONS and topic != "unknown" else "")
-            ticket["resolution"] = {
-                "id": uuid4().hex, "steps": steps, "confirmation": field(body, "confirmation", required=False),
-                "kind": kind, "topic": topic, "application": application, "by": ACTORS["analyst"],
-                "title": field(body, "title", required=False, limit=180) or proposal_title(topic, application, steps, ticket["title"]),
-                "at": stamp(),
-            }
-            ticket.update(topic=topic, application=application)
-            if kind == "article_miss" and not ticket["reference_article"]:
-                active = article_for(data, topic)
+            resolution = record_resolution(data, ticket, body, uuid4().hex)
+            ticket.update(resolution=resolution, topic=resolution["topic"], application=resolution["application"])
+            if resolution["kind"] == "article_miss" and not ticket["reference_article"]:
+                active = article_for(data, resolution["topic"])
                 if active:
                     ticket["reference_article"] = active[0]
             ticket["status"] = "resolved"
@@ -653,6 +731,36 @@ class Demo:
                 raise DemoError("Record a resolution before flagging this ticket.", 409)
             proposal, _ = find_or_create_proposal(data, ticket, "flag")
             ticket["flagged"] = True
+            return public(data, ticket=ticket, proposal=proposal)
+
+    def jira_resubmit(self, body):
+        with self.store.edit() as data:
+            ticket = entry(data, "tickets", field(body, "key", limit=32))
+            proposal = entry(data, "proposals", field(body, "proposal_id", limit=32), "id")
+            if (ticket["status"] != "resolved" or source_for(data, proposal) is not ticket
+                    or review_status(proposal) not in WAITING_FOR_ANALYST or not proposal.get("draft")):
+                raise DemoError("Resubmit evidence from the resolved ticket linked to the reviewer's request.", 409)
+            previous = ticket["resolution"]
+            resolution = record_resolution(data, ticket, body, previous["id"])
+            if proposal["active_revision"] and resolution["topic"] != proposal["topic"]:
+                raise DemoError("A published article keeps its application scope. Submit a separate fix for another application.", 409)
+            baseline = {key: proposal[key] for key in ("title", "steps", "applicability")}
+            scope, _ = resolution_details(resolution)
+            updated = {"title": resolution["title"], "steps": resolution["steps"], "applicability": scope}
+            draft = {key: updated[key] if proposal["draft"][key] == baseline[key] else proposal["draft"][key]
+                     for key in baseline}
+            ticket.setdefault("resolution_history", []).append(previous)
+            ticket.update(resolution=resolution, topic=resolution["topic"], application=resolution["application"])
+            proposal["review_history"].append({
+                "action": "Evidence resubmitted", "by": data["actors"]["analyst"], "at": resolution["at"],
+                "detail": "The analyst updated the linked resolution and returned the same proposal to the reviewer.",
+                "draft": proposal["draft"], "updated_draft": draft,
+            })
+            proposal.update(
+                updated, draft=draft, review_status="awaiting_review", topic=resolution["topic"],
+                application=resolution["application"], search_terms=search_terms(resolution["topic"], resolution["application"]),
+                confirmation=resolution["confirmation"], kind=resolution["kind"],
+            )
             return public(data, ticket=ticket, proposal=proposal)
 
     def review_run(self, body):
@@ -678,6 +786,7 @@ class Demo:
             proposal = entry(data, "proposals", field(body, "id", limit=32), "id")
             if proposal["status"] == "retired":
                 raise DemoError("A retired article remains in the review history.", 409)
+            earlier = proposal.get("draft")
             proposal["draft"] = {
                 "title": field(body, "title", limit=180, verbatim=True),
                 "steps": field(body, "steps", verbatim=True),
@@ -685,7 +794,37 @@ class Demo:
             }
             if proposal["active_revision"] is None:
                 proposal["status"] = "draft"
+            if review_status(proposal) not in WAITING_FOR_ANALYST:
+                proposal["review_status"] = "awaiting_review"
+            if proposal["draft"] != earlier:
+                proposal["review_history"].append({
+                    "action": "Draft edited", "by": data["actors"]["reviewer"], "at": stamp(),
+                    "draft": earlier, "updated_draft": proposal["draft"],
+                })
             return public(data, proposal=proposal)
+
+    def review_request_evidence(self, body):
+        action = field(body, "action", required=False, limit=40) or "request_evidence"
+        actions = {"request_evidence": ("needs_evidence", "Evidence requested"),
+                   "return_to_analyst": ("returned_to_analyst", "Returned to analyst")}
+        if action not in actions:
+            raise DemoError("Choose a reviewer action.")
+        with self.store.edit() as data:
+            proposal = entry(data, "proposals", field(body, "id", limit=32), "id")
+            source = source_for(data, proposal)
+            if not proposal.get("draft") or not source or review_status(proposal) != "awaiting_review":
+                raise DemoError("Choose a draft awaiting review with a linked source resolution.", 409)
+            status, label = actions[action]
+            gaps = evidence_gaps(source["resolution"], proposal["draft"])
+            detail = field(body, "detail", required=False, limit=1000)
+            if not detail:
+                detail = "Please add: " + ", ".join(gap["label"] for gap in gaps) + "." if gaps else "Please review and resubmit the source evidence."
+            proposal.update(review_status=status, reviewer=data["actors"]["reviewer"])
+            proposal["review_history"].append({
+                "action": label, "by": data["actors"]["reviewer"], "at": stamp(), "detail": detail,
+                "evidence_gaps": gaps,
+            })
+            return public(data, proposal=proposal, ticket=source)
 
     def review_reject(self, body):
         with self.store.edit() as data:
@@ -698,13 +837,18 @@ class Demo:
             proposal["draft"] = None
             if proposal["active_revision"] is None:
                 proposal["status"] = "rejected"
+            proposal["review_status"] = "rejected" if proposal["active_revision"] is None else "approved"
             return public(data, proposal=proposal)
 
     def review_approve(self, body):
         with self.store.edit() as data:
             proposal = entry(data, "proposals", field(body, "id", limit=32), "id")
-            if not proposal["draft"] or not proposal["publishable"]:
-                raise DemoError("Publishing requires a draft from confirmed reusable directions.", 409)
+            source = source_for(data, proposal)
+            if not proposal["draft"] or review_status(proposal) != "awaiting_review":
+                raise DemoError("Publishing requires a draft awaiting reviewer approval.", 409)
+            gaps = evidence_gaps(source["resolution"] if source else None, proposal["draft"])
+            if gaps:
+                raise DemoError("Approval needs " + ", ".join(gap["label"].lower() for gap in gaps) + ".", 409)
             existing = article_for(data, proposal["topic"])
             if existing and existing[0]["key"] != proposal["key"]:
                 raise DemoError("This topic already has an active article. Edit it to publish a new revision.", 409)
@@ -718,7 +862,11 @@ class Demo:
                 "retired_at": None, "topic": proposal["topic"],
                 "search_terms": proposal.get("search_terms", []),
             })
-            proposal.update(active_revision=number, draft=None, status="published")
+            proposal["review_history"].append({
+                "action": "Approved and published", "by": data["actors"]["reviewer"], "at": approved_at,
+                "detail": f"Published revision {number}.",
+            })
+            proposal.update(active_revision=number, draft=None, status="published", review_status="approved")
             return public(data, proposal=proposal)
 
     def review_retire(self, body):
@@ -732,14 +880,14 @@ class Demo:
             proposal["review_history"].append({
                 "action": "Retired article", "by": ACTORS["reviewer"], "at": retired_at, "draft": proposal["draft"],
             })
-            proposal.update(active_revision=None, draft=None, status="retired")
+            proposal.update(active_revision=None, draft=None, status="retired", review_status="retired")
             return public(data, proposal=proposal)
 
     def reset(self, body):
         self.store.backup()
         with self.store.edit() as data:
             data.clear()
-            data.update(seed())
+            data.update(seed(self.store.start_paused))
             result = public(data)
         self.wake_review.set()
         return result

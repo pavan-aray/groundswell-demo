@@ -27,12 +27,14 @@
       <div class="rail-bottom">
         <span class="local-label"><span class="status-dot" aria-hidden="true"></span> Local simulation</span>
         <a href="#sources" class="rail-button utility-link" data-testid="nav-sources"><span aria-hidden="true">▤</span> Data sources</a>
-        <button type="button" class="rail-button" data-action="reset-open" data-testid="reset-open"><span aria-hidden="true">↻</span> Reset demo data</button>
+        <button type="button" class="rail-button" data-action="walkthrough-start" data-testid="walkthrough-start"><span aria-hidden="true">↗</span> Start clean walkthrough</button>
+        <button type="button" class="rail-button" data-action="walkthrough-return" data-testid="walkthrough-return" hidden><span aria-hidden="true">↩</span> Return to rehearsal</button>
+        <button type="button" class="rail-button" data-action="reset-open" data-testid="reset-open" hidden><span aria-hidden="true">↻</span> Reset demo data</button>
       </div>
     </aside>
     <main class="main" id="main">
       <header class="topbar">
-        <div class="breadcrumb"><span>Groundswell support</span><span aria-hidden="true">/</span><strong id="breadcrumb-current">Slack</strong></div>
+        <div class="breadcrumb"><span>Groundswell support</span><span aria-hidden="true">/</span><strong id="breadcrumb-current">Slack</strong><span id="demo-mode" class="pill mode-status" data-testid="demo-mode" hidden></span></div>
         <button type="button" class="model-button" data-action="model-open" data-testid="model-open"><span class="status-dot pending" id="model-dot" aria-hidden="true"></span><span id="model-label">Model diagnostics</span><span aria-hidden="true" class="details-arrow">↗</span></button>
       </header>
       <div class="page">

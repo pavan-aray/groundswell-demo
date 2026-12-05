@@ -1,4 +1,4 @@
-"""Read and maintain this demo's designated Ticket Assignment Guide Sheet."""
+"""Resolve assignments from the live guide or its downloaded local snapshot."""
 
 import base64
 import hashlib
@@ -13,7 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from routing_guide import HEADERS, TAB, make_row, parse_import
+from routing_guide import HEADERS, TAB, make_row, parse_import, source_rows
 
 
 FALLBACK = "Demo Service Desk"
@@ -21,6 +21,9 @@ GOOGLE_AUTHORIZE = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
 GOOGLE_SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
 GOOGLE_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+EMAIL = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+\.[A-Za-z]{2,}")
+NO_VALUE = {"", "n a", "na", "none", "not applicable", "unknown"}
+LIVE_DISABLED = "Live Google Sheets access is disabled for this instance."
 SIGN_IN_HELP = (
     "In a Google Cloud project you can use with your work account, enable the Google Sheets API "
     "and create an OAuth client with application type Desktop app. Download the client JSON and "
@@ -112,7 +115,7 @@ def name_phrases(service, editable):
     parts = [normalized(part) for part in re.split(r"[()]", service)]
     phrases = set(split_phrases(editable) + parts)
     for part in parts:
-        if part.endswith((" ai", " app")):
+        if part.endswith((" ai", " app", " support")):
             phrases.add(part.rsplit(" ", 1)[0])
     return {phrase for phrase in phrases if len(phrase) >= 2 and phrase not in {"ai", "it", "app"}}
 
@@ -128,12 +131,48 @@ def request_category(context, requested=""):
         return "technical"
     if re.search(r"\b(?:access|provision|permission|request an account|new account)\b", context):
         return "access"
+    if has_phrase(context, "support"):
+        return "technical"
     return ""
 
 
-def result(status, detail, rule=None):
-    return {"status": status, "owner": rule["owner"] if status == "matched" else FALLBACK,
-            "detail": detail, "rule": rule, "at": timestamp()}
+def named_owner(value):
+    if (normalized(value) in NO_VALUE or value.startswith(("#", "https://", "http://", "mailto:"))
+            or EMAIL.search(value)):
+        return ""
+    return value
+
+
+def guide_contact(method, assignment_contact, request, provisioning):
+    """Use named contact fields as contact information, never as team assignment."""
+    purpose = "support"
+    if re.search(r"\b(?:access|support)\s*:", method, re.I):
+        parts = re.split(r"\b(access|support)\s*:\s*", method, flags=re.I)
+        by_purpose = {parts[i].casefold(): parts[i + 1].strip(" /\n")
+                      for i in range(1, len(parts), 2)}
+        if request == "access" and by_purpose.get("access"):
+            purpose = "access"
+        method = by_purpose.get(purpose, "")
+    method = method if normalized(method) not in NO_VALUE else ""
+    value = method or assignment_contact
+    if normalized(value) in NO_VALUE:
+        return None
+    if value.startswith("mailto:"):
+        value = value.removeprefix("mailto:")
+    address = value if EMAIL.fullmatch(value) else None
+    kind = "email" if address else "channel" if value.startswith("#") else "guide"
+    return {
+        "address": address, "method": kind, "text": value, "purpose": purpose,
+        "provisioning_owner_missing": not provisioning,
+    }
+
+
+def result(status, detail, rule=None, *, reason_code=None):
+    return {
+        "status": status, "reason_code": reason_code,
+        "owner": rule["owner"] if status == "matched" else None if status == "contact_only" else FALLBACK,
+        "detail": detail, "rule": rule, "contact": rule.get("contact") if rule else None, "at": timestamp(),
+    }
 
 
 def decide_rows(rows, context, application="", request_type=""):
@@ -143,6 +182,7 @@ def decide_rows(rows, context, application="", request_type=""):
     application = normalized(application)
     request = request_category(conversation, request_type)
     matches = []
+    matched_service = False
     for number, raw in enumerate(rows, start=2):
         row = [str(value).strip() if value is not None else "" for value in raw]
         row += [""] * (len(HEADERS) - len(row))
@@ -152,6 +192,7 @@ def decide_rows(rows, context, application="", request_type=""):
         phrases = name_phrases(service, editable)
         if not any(has_phrase(conversation, phrase) or has_phrase(application, phrase) for phrase in phrases):
             continue
+        matched_service = True
         specific = normalized(specific)
         specific_type = request_category("", specific)
         if specific not in {"", "any", "all"} and specific_type != request:
@@ -159,45 +200,67 @@ def decide_rows(rows, context, application="", request_type=""):
         requirements = split_phrases(required)
         if not all(has_phrase(conversation, phrase) for phrase in requirements):
             continue
+        provisioning, support = named_owner(provisioning), named_owner(support)
         if request == "access":
-            owner = provisioning or (contact if not support else "")
+            owner = provisioning
         elif request == "technical":
-            owner = support or (contact if not provisioning else "")
+            owner = support
         elif provisioning and support and normalized(provisioning) == normalized(support):
             owner = support
         else:
-            owner = contact if not provisioning and not support else ""
+            owner = ""
         rule = {
             "service": service, "heading": service, "request_type": request or "unspecified",
-            "owner": owner, "conditions": notes, "support_method": method,
+            "owner": owner or None, "conditions": notes, "support_method": method,
+            "provisioning_owner": provisioning or None, "support_owner": support or None,
+            "assignment_contact": contact or None, "contact": guide_contact(method, contact, request, provisioning),
             "links": links.splitlines(), "row": number, "source_url": source, "source_version": version,
         }
         matches.append((service.casefold(), bool(specific_type), len(requirements), rule, provisioning, support))
     if not matches:
-        return result("missing", "No applicable assignment rule in the Sheet matched this conversation and request type.")
+        if matched_service:
+            return result("missing", "The routing guide lists the service, but no rule applies to this request type or its conditions.",
+                          reason_code="no_applicable_rule")
+        return result("missing", "No service or alias in the routing guide matched this request.",
+                      reason_code="service_not_found")
     if len({entry[0] for entry in matches}) == 1:
         best = max((entry[1], entry[2]) for entry in matches)
         matches = [entry for entry in matches if entry[1:3] == best]
     if len(matches) != 1:
-        return result("ambiguous", "More than one Sheet rule could apply. Review the request and choose an owner.")
+        return result("ambiguous", "More than one routing guide rule could apply. Review the request and choose an owner.",
+                      reason_code="ambiguous_rule")
     _, _, _, rule, provisioning, support = matches[0]
     if not rule["owner"]:
+        contact = rule["contact"]
+        if contact and (request or not (provisioning or support)):
+            detail = f"The routing guide lists {contact['text']} as a {contact['purpose']} contact for {rule['service']}."
+            detail += (" The provisioning owner is blank." if request == "access"
+                       else " The guide lists no assignment owner for this request.")
+            return result("contact_only", detail, rule, reason_code="contact_without_owner")
         if not request and (provisioning or support):
-            return result("ambiguous", "The Sheet separates access from technical support. The request type is unclear.", rule)
-        return result("missing", "The matching Sheet row has no owner for this request type.", rule)
-    return result("matched", f"Assigned using Sheet row {rule['row']} for {rule['service']}.", rule)
+            return result("ambiguous", "The guide separates access from technical support. The request type is unclear.",
+                          rule, reason_code="request_type_unclear")
+        return result("missing", "The matching guide row has no owner or contact for this request type.", rule,
+                      reason_code="owner_not_listed")
+    return result("matched", f"Matched {rule['service']} in routing guide row {rule['row']}.", rule,
+                  reason_code="owner_matched")
 
 
 class SheetRouter:
-    def __init__(self, directory):
+    def __init__(self, directory, *, enable_live=True, snapshot_dir=None):
         self.directory = Path(directory).resolve()
+        self.enable_live = enable_live
+        self.snapshot_dir = Path(snapshot_dir).resolve() if snapshot_dir is not None else self.directory
         self.lock = RLock()
         self.pending_sign_in = {}
         self.access_token = None
         self.expires = 0
-        self.last_access = json_at(self.directory / "last-access.json") or None
+        self.last_access = (json_at(self.directory / "last-access.json") or None) if enable_live else None
+        self.last_routing = None
 
     def config(self):
+        if not self.enable_live:
+            return {}
         config = json_at(self.directory / "sheet.json")
         sheet_id = config.get("spreadsheet_id", "")
         if isinstance(sheet_id, str) and len(sheet_id) <= 100 and re.fullmatch(r"[\w-]+", sheet_id, re.ASCII):
@@ -205,27 +268,57 @@ class SheetRouter:
         return {}
 
     def client(self):
+        if not self.enable_live:
+            raise RoutingError(LIVE_DISABLED)
         installed = json_at(self.directory / "google-oauth-client.json").get("installed")
         if not isinstance(installed, dict) or not all(isinstance(installed.get(key), str) and installed[key]
                                                      for key in ("client_id", "client_secret")):
             raise RoutingError("A Google Desktop OAuth client is needed. See Data sources for the setup step.")
         return {key: installed[key] for key in ("client_id", "client_secret")}
 
+    def snapshot_metadata(self):
+        guide = json_at(self.snapshot_dir / "guide-source.json")
+        snapshot = guide.get("snapshot")
+        path = None
+        if isinstance(snapshot, str) and snapshot and Path(snapshot).name == snapshot:
+            try:
+                candidate = (self.snapshot_dir / snapshot).resolve()
+                if candidate.is_relative_to(self.snapshot_dir) and candidate.is_file():
+                    path = candidate
+            except (OSError, RuntimeError, ValueError):
+                pass
+        return guide, path
+
+    def snapshot_rows(self, guide, path):
+        if path is None:
+            raise RoutingError(guide.get("error") or "The downloaded guide snapshot is missing.")
+        try:
+            rows = source_rows(path.read_text(encoding="utf-8-sig"), source=guide.get("source_url") or "",
+                               version=guide.get("version") or "")
+        except (OSError, UnicodeError, ValueError, RecursionError) as error:
+            raise RoutingError(f"The downloaded guide snapshot could not be read. {error}") from None
+        if not any(row[9] == "Service" for row in rows):
+            raise RoutingError("The downloaded guide snapshot contains no service assignment matrix.")
+        return rows
+
     def status(self):
         config = self.config()
-        guide = json_at(self.directory / "guide-source.json")
-        snapshot = guide.get("snapshot")
-        path = self.directory / snapshot if isinstance(snapshot, str) and Path(snapshot).name == snapshot else None
+        guide, path = self.snapshot_metadata()
         try:
             self.client()
             client_ready = True
         except RoutingError:
             client_ready = False
-        token = json_at(self.directory / "google-oauth-token.json")
+        token = json_at(self.directory / "google-oauth-token.json") if client_ready else {}
         connected = client_ready and bool(token.get("refresh_token") or self.access_token)
+        source = self.last_routing["source"] if self.last_routing else None
+        if self.last_routing is None and path and not connected:
+            source = "snapshot"
         return {
             "configured": bool(config), "connected": connected, "can_sign_in": bool(config) and client_ready,
-            "sheet_url": config.get("url"), "tab": TAB, "snapshot_path": str(path) if path and path.is_file() else None,
+            "live_enabled": self.enable_live, "sheet_url": config.get("url"), "tab": TAB,
+            "snapshot_available": path is not None, "snapshot_path": str(path) if path else None,
+            "source": source, "last_routing": self.last_routing,
             "guide_source_url": guide.get("source_url"), "source_version": guide.get("version"),
             "downloaded_at": guide.get("downloaded_at"), "guide_error": guide.get("error"),
             "last_access": self.last_access, "sign_in_help": SIGN_IN_HELP,
@@ -233,7 +326,8 @@ class SheetRouter:
 
     def record(self, status, operation, detail):
         self.last_access = {"status": status, "operation": operation, "detail": detail, "at": timestamp()}
-        write_json(self.directory / "last-access.json", self.last_access)
+        if self.enable_live:
+            write_json(self.directory / "last-access.json", self.last_access)
 
     def access(self):
         if self.access_token and time.monotonic() < self.expires:
@@ -267,6 +361,8 @@ class SheetRouter:
         return call_google(append, payload={"values": payload}, bearer=self.access())
 
     def values_url(self, cells):
+        if not self.enable_live:
+            raise RoutingError(LIVE_DISABLED)
         config = self.config()
         if not config:
             raise RoutingError("The designated Google Sheet has not been configured.")
@@ -284,13 +380,42 @@ class SheetRouter:
 
     def decide(self, context, application="", request_type=""):
         with self.lock:
-            try:
-                rows = self.rows()
-                self.record("ok", "routing read", f"Read {len(rows)} rows from the designated Sheet.")
-            except RoutingError as error:
-                self.record("error", "routing read", str(error))
-                return result("unavailable", str(error))
-        return decide_rows(rows, context, application, request_type)
+            live_error = None
+            rows = None
+            guide, path = self.snapshot_metadata()
+            provenance = {
+                "source": None, "source_version": None, "source_path": None, "source_url": None,
+                "live_error": None,
+            }
+            if self.enable_live:
+                try:
+                    rows = self.rows()
+                    self.record("ok", "routing read", f"Read {len(rows)} rows from the designated Sheet.")
+                    provenance.update(source="live_sheet", source_url=self.config().get("url"))
+                except RoutingError as error:
+                    live_error = str(error)
+                    self.record("error", "routing read", live_error)
+            if rows is None:
+                provenance["live_error"] = live_error
+                try:
+                    rows = self.snapshot_rows(guide, path)
+                    provenance.update(source="snapshot", source_version=guide.get("version"),
+                                      source_path=str(path), source_url=guide.get("source_url"))
+                except RoutingError as error:
+                    detail = "The routing guide is unavailable. " + str(error)
+                    if live_error:
+                        detail = f"{detail} Live Sheet: {live_error}"
+                    decision = result("unavailable", detail, reason_code="guide_unavailable") | provenance
+                    self.remember_routing(decision)
+                    return decision
+            decision = decide_rows(rows, context, application, request_type) | provenance
+            if decision["source"] == "live_sheet" and decision["rule"]:
+                decision["source_version"] = decision["rule"]["source_version"] or None
+            self.remember_routing(decision)
+            return decision
+
+    def remember_routing(self, decision):
+        self.last_routing = {key: decision[key] for key in ("source", "source_version", "status", "at", "live_error", "detail")}
 
     def import_text(self, text):
         source = json_at(self.directory / "guide-source.json").get("source_url", "")
@@ -382,6 +507,8 @@ class SheetRouter:
         return GOOGLE_AUTHORIZE + "?" + urlencode(params)
 
     def finish_sign_in(self, base_url, query):
+        if not self.enable_live:
+            raise RoutingError(LIVE_DISABLED)
         def first(key):
             value = query.get(key)
             return value[0] if isinstance(value, list) and value else value
