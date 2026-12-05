@@ -246,6 +246,14 @@ export async function launchChrome(root, directory, { width = 1440, height = 100
     })()`), selector);
   }
 
+  async function pressKey(key, { control = false } = {}) {
+    const codes = { Tab: ['Tab', 9], Home: ['Home', 36], ArrowUp: ['ArrowUp', 38], a: ['KeyA', 65] };
+    const [code, windowsVirtualKeyCode] = codes[key];
+    const event = { key, code, windowsVirtualKeyCode, modifiers: control ? 2 : 0 };
+    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...event });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+  }
+
   return {
     records, exceptions, evaluate,
     navigate: async url => {
@@ -260,6 +268,8 @@ export async function launchChrome(root, directory, { width = 1440, height = 100
       `[...document.querySelectorAll(${literal(selector)})].find(el => el.textContent.trim() === ${literal(text)})`, text)),
     fill: (id, value) => fillSelector(selectorFor(id), value),
     fillSelector,
+    pressKey,
+    insertText: text => cdp.send('Input.insertText', { text }),
     text: id => evaluate(`document.querySelector(${literal(selectorFor(id))})?.innerText || ''`),
     read: () => evaluate('document.body.innerText'),
     screenshot: async file => {

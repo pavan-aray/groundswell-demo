@@ -60,6 +60,7 @@ let scheduleOpen = false;
 let pendingSchedule;
 let busy = false;
 let refreshNeeded = false;
+let refreshingJira = false;
 let refreshSequence = 0;
 let statusSequence = 0;
 let modalType;
@@ -326,27 +327,47 @@ function ticketList(tickets, empty) {
     `<a class="list-item" href="${href("jira", ticket.key)}" aria-current="${!archiveRoute() && ticket.key === currentTicket && !creatingTicket}" data-testid="jira-ticket"><strong>${esc(ticket.key)}</strong><small>${esc(clamped(ticket.title, 62))}</small></a>`).join("") || `<p class="list-empty">${empty}</p>`}</div>`;
 }
 
-function resolutionFields(resolution = {}, evidence = false, confirmations = []) {
-  const attr = name => evidence ? test(`jira-evidence-${name}`) : "";
+const evidenceFieldNames = {
+  scope: "topic", applicability: "applicability", procedure: "steps", confirmation: "confirmation", kind: "kind"
+};
+const sourceEvidenceGaps = item => (item.evidence_gaps ?? []).filter(gap => Object.hasOwn(evidenceFieldNames, gap.code));
+
+function resolutionFields(resolution = {}, {evidence = false, confirmations = [], gaps = []} = {}) {
   const topic = resolution.application || (resolution.topic === "groundswell_access" ? "Groundswell" : resolution.topic !== "unknown" ? resolution.topic : "") || "";
   const selected = confirmations.find(entry => entry.id === resolution.confirmation_message_id && entry.text === resolution.confirmation);
-  return `
-    <div class="field-group">
-      <label>App or service<input name="topic" maxlength="120"${test(evidence ? "jira-evidence-topic" : "resolution-topic")} value="${esc(topic)}" placeholder="For example, Claude"></label>
-      <label>Resolution type<select name="kind"${attr("kind")}>${Object.entries(categories).map(([value, label]) => `<option value="${value}"${resolution.kind === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>
-    </div>
-    <label>Request applicability<textarea name="applicability" maxlength="1000"${test(evidence ? "jira-evidence-applicability" : "resolution-applicability")} placeholder="Who can use this fix, and for what request?">
-${esc(resolution.applicability)}</textarea></label>
-    <label>Verified steps or fix<textarea name="steps" required maxlength="4000"${attr("steps")}>
-${esc(resolution.steps)}</textarea></label>
-    ${confirmations.length ? `<label>Use recorded employee confirmation
-      <select name="confirmation_message_id" data-confirmation-select${test(evidence ? "jira-evidence-confirmation-record" : "jira-resolution-confirmation-record")}>
-        <option value="">Enter confirmation below</option>
-        ${confirmations.map(entry => `<option value="${esc(entry.id)}" data-confirmation-text="${esc(entry.text)}"${selected?.id === entry.id ? " selected" : ""}>${esc(clamped(entry.text, 110))}</option>`).join("")}
-      </select></label>` : ""}
-    <label>Employee confirmation<textarea name="confirmation" maxlength="4000" placeholder="What did the employee confirm?"${attr("confirmation")}>
-${esc(resolution.confirmation)}</textarea></label>
-    <label>Article title<input name="title" maxlength="180"${test(evidence ? "jira-evidence-title" : "resolution-title")} value="${esc(resolution.title)}" placeholder="Optional. Leave blank to use a title based on the resolution."></label>`;
+  const fieldsWithGaps = new Map(gaps.map(gap => [evidenceFieldNames[gap.code], gap]));
+  const prefix = evidence ? "jira-evidence" : "resolution";
+  const id = name => `${prefix}-${name}`;
+  const attributes = name => `id="${id(name)}"${test(id(name))}${fieldsWithGaps.has(name) ? ` aria-describedby="${id(name)}-gap"` : ""}`;
+  const field = (name, label, control) => {
+    const gap = fieldsWithGaps.get(name);
+    return `<div class="resolution-field${gap ? " evidence-field-needed" : ""}"${gap ? ` data-gap-code="${esc(gap.code)}"` : ""}>
+      <div class="resolution-field-heading"><label for="${id(name)}">${label}</label>${gap ? pill("Evidence needed", "amber") : ""}</div>
+      ${control}
+      ${gap ? `<p class="small evidence-field-detail" id="${id(name)}-gap">${esc(gap.detail || gap.label)}</p>` : ""}
+    </div>`;
+  };
+  const textarea = (name, value, limit, placeholder, required = false) =>
+    `<textarea name="${name}" maxlength="${limit}" ${attributes(name)}${required ? " required" : ""} placeholder="${placeholder}">
+${esc(value)}</textarea>`;
+  const confirmationPicker = confirmations.length ? `<div class="resolution-field">
+    <label for="${id("confirmation-record")}">Use recorded employee confirmation</label>
+    <select id="${id("confirmation-record")}" name="confirmation_message_id" data-confirmation-select${test(evidence ? "jira-evidence-confirmation-record" : "jira-resolution-confirmation-record")}>
+      <option value="">Enter confirmation below</option>
+      ${confirmations.map(entry => `<option value="${esc(entry.id)}" data-confirmation-text="${esc(entry.text)}"${selected?.id === entry.id ? " selected" : ""}>${esc(clamped(entry.text, 110))}</option>`).join("")}
+    </select>
+  </div>` : "";
+  const fields = {
+    topic: field("topic", "App or service", `<input name="topic" maxlength="120" ${attributes("topic")} value="${esc(topic)}" placeholder="For example, Claude">`),
+    kind: field("kind", "Resolution type", `<select name="kind" ${attributes("kind")}>${Object.entries(categories).map(([value, label]) => `<option value="${value}"${resolution.kind === value ? " selected" : ""}>${label}</option>`).join("")}</select>`),
+    applicability: field("applicability", "Request applicability", textarea("applicability", resolution.applicability, 1000, "Who can use this fix, and for what request?")),
+    steps: field("steps", "Verified steps or fix", textarea("steps", resolution.steps, 4000, "Describe what the employee did and what worked", true)),
+    confirmation: confirmationPicker + field("confirmation", "Employee confirmation", textarea("confirmation", resolution.confirmation, 4000, "What did the employee confirm?")),
+    title: field("title", "Article title", `<input name="title" maxlength="180" ${attributes("title")} value="${esc(resolution.title)}" placeholder="Optional. Leave blank to use a title based on the resolution.">`)
+  };
+  if (!evidence) return `<div class="field-group">${fields.topic}${fields.kind}</div>${fields.applicability}${fields.steps}${fields.confirmation}${fields.title}`;
+  const order = new Set([...fieldsWithGaps.keys(), ...Object.keys(fields)]);
+  return [...order].map(name => fields[name]).join("");
 }
 
 const evidenceHref = key => href("jira", key, "evidence");
@@ -372,7 +393,8 @@ function proposalSourceHref(item) {
 }
 
 function analystEvidenceQueue(tickets) {
-  const requested = tickets.filter(ticket => ticket.linked_proposal && awaitsAnalyst(ticket.linked_proposal));
+  const requested = tickets.filter(ticket => ticket.linked_proposal &&
+    (awaitsAnalyst(ticket.linked_proposal) || (ticket.linked_proposal.review_status === "awaiting_review" && sourceEvidenceGaps(ticket.linked_proposal).length)));
   const entries = requested.map(ticket => {
     const item = ticket.linked_proposal;
     const gaps = item.evidence_gaps?.map(gap => gap.label).filter(Boolean).join(", ");
@@ -392,7 +414,8 @@ function analystEvidence(ticket) {
   if (!link) return "";
   const item = state.proposals.find(proposal => proposal.id === link.id) ?? link;
   const waiting = awaitsAnalyst(item);
-  const blocked = item.review_status === "awaiting_review" && Boolean(item.evidence_gaps?.length);
+  const gaps = sourceEvidenceGaps(item);
+  const blocked = item.review_status === "awaiting_review" && gaps.length > 0;
   const editable = waiting || (route().revision === "evidence" && blocked);
   const lastRequest = link.evidence_request ?? (waiting ? item.review_history?.findLast(entry =>
     ["request_evidence", "return_to_analyst"].includes(entry.action) ||
@@ -400,14 +423,18 @@ function analystEvidence(ticket) {
   return `<div class="content analyst-evidence" id="ticket-evidence" data-testid="jira-evidence">
     <div class="detail-head"><div><h4 class="section-title">${editable ? "Add missing evidence" : "Knowledge review"}</h4>
       <p>Proposal <a href="${href("knowledge", link.id)}">${esc(link.key)}</a> · Reviewer ${esc(link.reviewer || state.actors.reviewer)}${editable ? ` · Analyst ${esc(state.actors.analyst)}` : ""}</p></div>
-      ${pill(proposalLabel(item), waiting ? "amber" : "blue")}</div>
+      <div class="actions">${pill(proposalLabel(item), waiting || blocked ? "amber" : "blue")}
+        ${editable ? button("Edit evidence", "jira-evidence-focus", "", "jira-edit-evidence") : blocked ? `<a class="button primary" href="${evidenceHref(ticket.key)}" data-testid="jira-edit-evidence">Edit evidence</a>` : ""}
+      </div></div>
     ${lastRequest?.detail ? `<div class="callout warning"><h4>Reviewer note</h4>${copy(lastRequest.detail)}
       <p class="small spaced">${esc(lastRequest.by || lastRequest.actor)} · ${timestamp(lastRequest.at, true)}</p></div>` : ""}
-    ${editable ? `${gapList(item.evidence_gaps, "jira-evidence-gaps")}
-      <form class="fields spaced" data-form="jira-resubmit" data-proposal="${esc(link.id)}">
-        ${resolutionFields(ticket.resolution ?? {}, true, employeeConfirmations(ticket))}
-        <div class="actions"><button class="button primary" type="submit" data-testid="jira-evidence-submit">Save and resubmit</button></div>
-      </form>` : ""}
+    ${editable ? `<form class="fields evidence-editor" data-form="jira-resubmit" data-proposal="${esc(link.id)}" data-testid="jira-evidence-form">
+      <p class="evidence-editor-intro">Edit the saved values below. Fields marked <strong>Evidence needed</strong> are listed first.</p>
+      <div class="fields evidence-editor-fields" data-testid="jira-evidence-gaps">
+        ${resolutionFields(ticket.resolution ?? {}, {evidence: true, confirmations: employeeConfirmations(ticket), gaps})}
+      </div>
+      <div class="actions"><button class="button primary" type="submit" data-testid="jira-evidence-submit">Save and resubmit</button></div>
+    </form>` : blocked ? gapList(gaps, "jira-evidence-gaps") : ""}
   </div>`;
 }
 
@@ -502,7 +529,10 @@ function jiraRoutePreview(decision) {
   </div>`;
 }
 
-function jiraDetails(ticket, archived = false) {
+const pendingDottie = ticket => ticket?.dottie_automation?.status === "queued";
+const autoDottieEnabled = () => state?.jira_settings?.auto_dottie !== false;
+
+function jiraConsultationPanels(ticket, archived = false) {
   const {owner, status, suggestion, origin} = ticket;
   const isResolved = status === "resolved";
   const dottieOwned = owner === "Dottie" && !isResolved;
@@ -513,22 +543,25 @@ function jiraDetails(ticket, archived = false) {
   const preview = suggestion?.routing;
   const previewOwner = preview?.status === "matched" && preview.owner ? preview.owner : "";
   const previewPanel = jiraRoutePreview(preview);
-  const handedOff = assignment || origin === "slack" ||
-    ticket.history.some(event => ["Jira Intake", "Dottie"].includes(event.from) && !["Jira Intake", "Dottie"].includes(event.to));
   const handoffOwner = assignment?.owner || state.routing.owner || "Demo Service Desk";
   const assign = !archived && (intake || dottieOwned)
     ? button(previewOwner ? `Route to ${previewOwner}` : "Route using guide", "jira-assign", "", "jira-assign",
       previewOwner ? `data-expected-owner="${esc(previewOwner)}"` : "") : "";
-  const useDottie = canAsk && !suggestion ? button("Use Dottie", "jira-ask", "primary", "jira-use-dottie") : "";
-  const askAgain = canAsk && suggestion ? button(suggestion.kind === "unavailable" ? "Retry" : "Use Dottie again", "jira-ask", "", "jira-ask") : "";
+  const automaticPending = canAsk && pendingDottie(ticket);
+  const useDottie = canAsk && !suggestion && !automaticPending ? button("Use Dottie", "jira-ask", "primary", "jira-use-dottie") : "";
+  const askAgain = canAsk && suggestion && !automaticPending ? button(suggestion.kind === "unavailable" ? "Retry" : "Use Dottie again", "jira-ask", "", "jira-ask") : "";
   const progress = '<p class="small jira-dottie-progress" role="status" data-testid="jira-dottie-progress" hidden>Getting a private suggestion from Dottie…</p>';
+  const queued = automaticPending ? `<div class="callout private" data-testid="jira-auto-progress">
+    <h4>Dottie suggestion · private</h4>
+    <p class="small jira-dottie-progress jira-auto-waiting" role="status" data-testid="jira-dottie-progress">Automatic consultation queued or in progress…</p>
+  </div>` : "";
   const baseline = ticket.jira_response ? `<div class="callout jira-baseline" data-testid="jira-agent-simulated">
       <h4>Jira agent response · simulated</h4>
       ${copy(ticket.jira_response.text)}
       ${ticket.jira_response.at ? `<p class="small spaced">${timestamp(ticket.jira_response.at, true)}</p>` : ""}
       ${useDottie ? `<div class="actions">${useDottie}</div>${progress}` : ""}
     </div>` : "";
-  const privateBox = suggestion && origin !== "slack" ? `<div class="callout private" data-testid="jira-suggestion" data-answer-kind="${esc(suggestion.kind)}" data-model-status="${esc(suggestion.model_status)}" data-match-status="${esc(suggestion.match_status)}">
+  const privateBox = queued || (suggestion && origin !== "slack" ? `<div class="callout private" data-testid="jira-suggestion" data-answer-kind="${esc(suggestion.kind)}" data-model-status="${esc(suggestion.model_status)}" data-match-status="${esc(suggestion.match_status)}">
       <div class="suggestion-heading"><h4>Dottie suggestion · private</h4>${button("Request diagnostics", "jira-diagnostics", "slim", "jira-diagnostics")}</div>
       <div class="pills suggestion-status">${pill(modelStatus(suggestion), suggestion.kind === "unavailable" ? "red" : "purple")}${suggestion.match_status && suggestion.match_status !== "not_attempted" ? pill(matchStatuses[suggestion.match_status] || suggestion.match_status, suggestion.article ? "green" : "amber") : ""}</div>
       ${copy(suggestion.text)}
@@ -537,20 +570,9 @@ function jiraDetails(ticket, archived = false) {
       ${previewPanel}
       ${suggestion.kind === "article" && !active ? '<p class="small spaced">This revision has changed. Use Dottie again for a current draft.</p>' : ""}
       ${suggestion.kind === "unavailable" && suggestion.reason ? `<p class="small spaced">${esc(suggestion.reason)}</p>` : ""}
-      ${suggestion.consulted_at ? `<p class="small spaced">Requested by ${esc(suggestion.consulted_by || state.actors.analyst)} · ${timestamp(suggestion.consulted_at, true)}</p>` : ""}
+      ${suggestion.consulted_at ? `<p class="small spaced">${suggestion.consultation_mode === "automatic" ? "Automatic consultation" : `Requested by ${esc(suggestion.consulted_by || state.actors.analyst)}`} · ${timestamp(suggestion.consulted_at, true)}</p>` : ""}
       ${(previewPanel && assign) || askAgain ? `<div class="actions">${previewPanel ? assign : ""}${askAgain}</div>${progress}` : ""}
-    </div>` : origin === "slack" ? '<p class="small">Employee updates for this request stay in the original Slack thread.</p>' : !baseline && useDottie ? `<div class="actions">${useDottie}</div>${progress}` : "";
-  const attempted = Array.isArray(ticket.attempted_steps) ? ticket.attempted_steps.join("\n") : ticket.attempted_steps;
-  const details = `<dl class="evidence">
-    ${origin !== "jira" ? `<dt>Question</dt><dd class="copy">${esc(ticket.question)}</dd>` : ""}
-    ${ticket.request_context_text ? `<dt>Request context</dt><dd class="copy" data-testid="jira-request-context">${esc(ticket.request_context_text)}</dd>` : ""}
-    ${ticket.latest_question && ticket.latest_question !== ticket.question ? `<dt>Latest Slack message</dt><dd class="copy" data-testid="jira-latest-question">${esc(ticket.latest_question)}</dd>` : ""}
-    <dt>Requested by</dt><dd>${esc(ticket.requester)}</dd>
-    <dt>Owner</dt><dd><span data-testid="jira-owner">${esc(owner)}</span>${!assignment && owner === state.routing.owner ? '<p class="small">Simulated owner in this replay</p>' : ""}</dd>
-    ${attempted ? `<dt>Attempted steps</dt><dd class="copy" data-testid="jira-attempted">${esc(attempted)}</dd>` : ""}
-    ${ticket.reason ? `<dt>${handedOff ? "Handoff reason" : "Intake status"}</dt><dd class="copy" data-testid="jira-handoff-reason">${esc(ticket.reason)}</dd>` : ""}
-    ${ticket.reference_article ? `<dt>Referenced article</dt><dd>${citation(ticket.reference_article)}</dd>` : ""}
-  </dl>`;
+    </div>` : origin === "slack" ? '<p class="small">Employee updates for this request stay in the original Slack thread.</p>' : !baseline && useDottie ? `<div class="actions">${useDottie}</div>${progress}` : "");
   const routing = assignment ? `<div class="callout" data-testid="jira-routing">
     <div class="suggestion-heading"><h4>Handoff routing</h4>${pill(routeStatuses[assignment.status] || assignment.status || "Routing recorded", assignment.status === "matched" ? "green" : "amber")}</div>
     <dl class="evidence">
@@ -563,6 +585,28 @@ function jiraDetails(ticket, archived = false) {
     ${supportContact(assignment)}
     ${assign ? `<div class="actions">${assign}</div>` : ""}
   </div>` : assign && !previewPanel ? `<div class="actions">${assign}</div>` : "";
+  return `${baseline}${privateBox}${routing}`;
+}
+
+function jiraDetails(ticket, archived = false) {
+  const {owner, status, origin} = ticket;
+  const isResolved = status === "resolved";
+  const dottieOwned = owner === "Dottie" && !isResolved;
+  const intake = owner === "Jira Intake" && !isResolved;
+  const assignment = ticket.routing;
+  const handedOff = assignment || origin === "slack" ||
+    ticket.history.some(event => ["Jira Intake", "Dottie"].includes(event.from) && !["Jira Intake", "Dottie"].includes(event.to));
+  const attempted = Array.isArray(ticket.attempted_steps) ? ticket.attempted_steps.join("\n") : ticket.attempted_steps;
+  const details = `<dl class="evidence">
+    ${origin !== "jira" ? `<dt>Question</dt><dd class="copy">${esc(ticket.question)}</dd>` : ""}
+    ${ticket.request_context_text ? `<dt>Request context</dt><dd class="copy" data-testid="jira-request-context">${esc(ticket.request_context_text)}</dd>` : ""}
+    ${ticket.latest_question && ticket.latest_question !== ticket.question ? `<dt>Latest Slack message</dt><dd class="copy" data-testid="jira-latest-question">${esc(ticket.latest_question)}</dd>` : ""}
+    <dt>Requested by</dt><dd>${esc(ticket.requester)}</dd>
+    <dt>Owner</dt><dd><span data-testid="jira-owner">${esc(owner)}</span>${!assignment && owner === state.routing.owner ? '<p class="small">Simulated owner in this replay</p>' : ""}</dd>
+    ${attempted ? `<dt>Attempted steps</dt><dd class="copy" data-testid="jira-attempted">${esc(attempted)}</dd>` : ""}
+    ${ticket.reason ? `<dt>${handedOff ? "Handoff reason" : "Intake status"}</dt><dd class="copy" data-testid="jira-handoff-reason">${esc(ticket.reason)}</dd>` : ""}
+    ${ticket.reference_article ? `<dt>Referenced article</dt><dd>${citation(ticket.reference_article)}</dd>` : ""}
+  </dl>`;
   const earlierMessages = (ticket.slack_context ?? []).slice(1, -1);
   const context = earlierMessages.length ? `<details class="content"><summary>Earlier Slack messages</summary><ul class="clean-list spaced">${earlierMessages.map(text => `<li class="event">${copy(text)}</li>`).join("")}</ul></details>` : "";
   const history = `<div class="content"><h4 class="section-title">Assignment history</h4>
@@ -585,7 +629,7 @@ function jiraDetails(ticket, archived = false) {
   const resolution = canResolve ? `<details class="content" data-testid="jira-resolution">
     <summary>Document outcome</summary>
     <form class="fields spaced" data-form="jira-resolve">
-      ${resolutionFields({application: ticket.application, topic: ticket.topic}, false, employeeConfirmations(ticket))}
+      ${resolutionFields({application: ticket.application, topic: ticket.topic}, {confirmations: employeeConfirmations(ticket)})}
       <div class="actions">
         <button class="button primary" type="submit" name="finish" value="flag" data-testid="jira-resolve-flag">Resolve and flag for Dottie review</button>
         <button class="button" type="submit" name="finish" value="resolve" data-testid="jira-resolve">Resolve ticket</button>
@@ -598,7 +642,7 @@ function jiraDetails(ticket, archived = false) {
       ${details}
   </div>
   ${!archived && route().revision === "evidence" ? analystEvidence(ticket) : ""}
-  <div class="content replies">${baseline}${privateBox}${routing}</div>
+  <div class="content replies" data-jira-panels>${jiraConsultationPanels(ticket, archived)}</div>
   ${jiraConversation(ticket, archived)}${resolution}
   ${!archived && route().revision !== "evidence" ? analystEvidence(ticket) : ""}${context}${history}${notes}${documented}`;
 }
@@ -616,6 +660,10 @@ function renderJira() {
     </form></div>`;
   return `<section class="surface">
     ${workspaceHeader("jira", `Analyst view · ${esc(state.actors.analyst)}`, current && !archived && !creatingTicket ? button("New Jira request", "jira-new", "primary", "jira-new") : "")}
+    <div class="jira-settings">
+      <label for="jira-auto-dottie" class="checkbox"><input id="jira-auto-dottie" type="checkbox" data-testid="jira-auto-dottie"${autoDottieEnabled() ? " checked" : ""}> Consult Dottie automatically for new Jira requests</label>
+      <span class="small" role="status" data-jira-settings-status>${autoDottieEnabled() ? "Queues a private suggestion on each new Jira request." : "Use Dottie is available on new Jira requests."}</span>
+    </div>
     <div class="workspace-layout">
       <aside class="workspace-list">
         ${analystEvidenceQueue(ordered)}
@@ -990,9 +1038,8 @@ function focusAnalystEvidence() {
   const panel = workspace.querySelector("#ticket-evidence");
   const form = panel?.querySelector("form");
   const gap = panel?.querySelector("[data-gap-code]")?.dataset.gapCode;
-  const fields = {applicability: "applicability", scope: "topic", procedure: "steps", confirmation: "confirmation", kind: "kind"};
-  const target = form?.elements.namedItem(fields[gap] || "topic") ?? panel?.querySelector("a");
-  panel?.scrollIntoView({block: "start"});
+  const target = form?.elements.namedItem(evidenceFieldNames[gap] || "topic") ?? panel?.querySelector("a");
+  (target?.closest(".resolution-field") ?? panel)?.scrollIntoView({block: "center", inline: "nearest"});
   target?.focus({preventScroll: true});
 }
 
@@ -1044,7 +1091,7 @@ function showDialog(type, diagnostic = undefined) {
   }
 }
 
-async function perform(operation, {pending = "Updating local demo…", success = "", focus = ""} = {}) {
+async function perform(operation, {pending = "Updating local demo…", success = "", focus = "", renderView = true} = {}) {
   if (busy) return;
   busy = true;
   refreshSequence++;
@@ -1053,7 +1100,7 @@ async function perform(operation, {pending = "Updating local demo…", success =
   try {
     const result = await operation();
     setNotice(typeof success === "function" ? success(result) : success);
-    render();
+    if (renderView) render();
     if (focus) workspace.querySelector(focus)?.focus();
     return result;
   } catch (error) {
@@ -1066,6 +1113,35 @@ async function perform(operation, {pending = "Updating local demo…", success =
     workspace.removeAttribute("aria-busy");
     busy = false;
     notice.classList.remove("busy");
+  }
+}
+
+async function saveJiraSettings(checkbox) {
+  if (!state || busy) {
+    checkbox.checked = autoDottieEnabled();
+    return;
+  }
+  const enabled = checkbox.checked;
+  const focused = document.activeElement === checkbox;
+  const status = workspace.querySelector("[data-jira-settings-status]");
+  const create = workspace.querySelector('[data-testid="jira-create"]');
+  checkbox.disabled = true;
+  if (create) create.disabled = true;
+  if (status) status.textContent = "Saving Jira consultation setting…";
+  try {
+    const result = await perform(async () => accept(await api("jira/settings", {auto_dottie: enabled})), {
+      pending: "Saving Jira consultation setting…",
+      renderView: false
+    });
+    if (status?.isConnected) {
+      status.textContent = !result ? "The previous setting is still in use."
+        : autoDottieEnabled() ? "On for new Jira requests." : "Off for new Jira requests.";
+    }
+  } finally {
+    checkbox.checked = autoDottieEnabled();
+    checkbox.disabled = false;
+    if (create) create.disabled = false;
+    if (focused && checkbox.isConnected && document.activeElement === document.body) checkbox.focus({preventScroll: true});
   }
 }
 
@@ -1166,6 +1242,9 @@ function handleAction(action, element) {
       creatingTicket = true;
       render();
       workspace.querySelector('[data-testid="jira-input"]').focus();
+      break;
+    case "jira-evidence-focus":
+      focusAnalystEvidence();
       break;
     case "jira-cancel":
       creatingTicket = false;
@@ -1360,6 +1439,32 @@ async function refreshReview() {
   }
 }
 
+async function refreshJiraAutomation() {
+  const {view} = route();
+  if (!state || busy || refreshingJira || view !== "jira" || creatingTicket || archiveRoute()) return;
+  const ticket = selectedJiraTicket();
+  const panels = workspace.querySelector("[data-jira-panels]");
+  if (!pendingDottie(ticket) || !panels) return;
+  const sequence = refreshSequence;
+  const mode = workspaceId;
+  refreshingJira = true;
+  try {
+    const update = await api("state");
+    if (busy || sequence !== refreshSequence || mode !== workspaceId || !panels.isConnected) return;
+    const current = update.tickets.find(item => item.key === ticket.key && item.created_at === ticket.created_at);
+    if (!current) return;
+    state = update;
+    if (!pendingDottie(current)) {
+      panels.innerHTML = jiraConsultationPanels(current);
+      renderModelStatus();
+    }
+  } catch {
+    // Keep the currently displayed ticket and its draft while the next poll retries.
+  } finally {
+    refreshingJira = false;
+  }
+}
+
 document.addEventListener("click", event => {
   if (event.target.closest(".skip")) {
     event.preventDefault();
@@ -1382,7 +1487,7 @@ document.addEventListener("click", event => {
     if (location.hash !== hash) {
       history.pushState(null, "", hash);
       renderRoute();
-    }
+    } else if (hash.endsWith("/evidence")) focusAnalystEvidence();
   }
 });
 document.addEventListener("submit", event => {
@@ -1401,6 +1506,10 @@ document.addEventListener("input", event => {
   }
 });
 document.addEventListener("change", async event => {
+  if (event.target.matches('[data-testid="jira-auto-dottie"]')) {
+    await saveJiraSettings(event.target);
+    return;
+  }
   if (event.target.matches("[data-confirmation-select]")) {
     const field = event.target.form.elements.namedItem("confirmation");
     const quote = event.target.selectedOptions[0]?.dataset.confirmationText;
@@ -1436,3 +1545,4 @@ try {
 }
 void checkModel();
 setInterval(refreshReview, 1500);
+setInterval(refreshJiraAutomation, 900);

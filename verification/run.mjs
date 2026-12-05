@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { copyFile, mkdir, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +10,7 @@ import { assertMissing, conversation, flaggedLearning, scheduledLearning } from 
 import { reviewer, routingAndClock, walkthrough } from './v3.mjs';
 import { evidenceV4, jiraOptIn, routingV4 } from './v4.mjs';
 import { freshLearning } from './v5.mjs';
+import { jiraAutomationV6, slackEvidenceV6 } from './v6.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const runDirectory = join(root, 'verification', 'runs', `workflow-${Date.now()}`);
@@ -105,7 +107,7 @@ async function slack(browser, text, fresh = true) {
   return { thread, answer, record };
 }
 
-async function jiraIntake(browser, text, { fromEmpty = false } = {}) {
+async function jiraIntake(browser, text, { fromEmpty = false, automatic = false } = {}) {
   await selectView(browser, 'jira');
   if (fromEmpty) await browser.clickSelector('[data-testid="jira-empty"] [data-testid="jira-new"]');
   else await browser.click('jira-new');
@@ -116,8 +118,11 @@ async function jiraIntake(browser, text, { fromEmpty = false } = {}) {
   const { ticket } = record.response;
   await until(() => browser.evaluate(`location.hash === '#jira/${ticket.key}'`), `selected Jira ticket ${ticket.key}`);
   await workspaceIdle(browser);
-  assert.equal(ticket.suggestion, null);
-  assert.equal(ticket.model_requests.length, 0);
+  if (automatic) assert.ok(ticket.dottie_automation, 'Automatic Jira intake must track its own job');
+  else {
+    assert.equal(ticket.suggestion, null);
+    assert.equal(ticket.model_requests.length, 0);
+  }
   assert.equal(ticket.replies.length, 0);
   return { ticket, record };
 }
@@ -182,7 +187,7 @@ async function forwardOllama(port, onChat = undefined) {
       }
       const parts = [];
       for await (const part of incoming) parts.push(part);
-      if (incoming.url === '/api/chat' && incoming.method === 'POST') onChat?.();
+      if (incoming.url === '/api/chat' && incoming.method === 'POST') await onChat?.();
       const response = await fetch(ollamaUrl + incoming.url, {
         method: incoming.method, body: parts.length ? Buffer.concat(parts) : undefined,
         headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(40_000),
@@ -292,12 +297,19 @@ async function runCase(name, test) {
   if (requestedCases.length && !requestedCases.includes(name)) return;
   const directory = join(runDirectory, name);
   await mkdir(directory, { recursive: true });
-  const modelPort = ['outage', 'timeout', 'jira-opt-in'].includes(name) ? await freePort() : undefined;
+  const clone = join(root, 'verification', 'runs', 'v6-evidence-source', 'demo.sqlite3');
+  const usesEvidenceClone = name === 'v6-evidence' && process.env.GROUNDSWELL_TEST_RECREATE_EVIDENCE !== '1'
+    && await stat(clone).then(file => file.isFile(), () => false);
+  if (usesEvidenceClone) {
+    await mkdir(join(directory, 'state'), { recursive: true });
+    await copyFile(clone, join(directory, 'state', 'demo.sqlite3'), constants.COPYFILE_EXCL);
+  }
+  const modelPort = ['outage', 'timeout', 'jira-opt-in', 'v6-automation'].includes(name) ? await freePort() : undefined;
   const config = { ollamaUrl: modelPort ? `http://127.0.0.1:${modelPort}` : ollamaUrl,
     extraArgs: name === 'timeout' ? ['--no-sheet', '--model-timeout', '0.8'] : ['--no-sheet'],
     legacyFixture: ['acceptance', 'timer', 'jira-opt-in'].includes(name) };
   const control = {
-    directory, modelPort, app: await launchApp(root, directory, config),
+    directory, modelPort, usesEvidenceClone, app: await launchApp(root, directory, config),
     async restart() {
       await this.app.stop();
       this.app = await launchApp(root, directory, { ...config, port: this.app.port, legacyFixture: false });
@@ -305,6 +317,7 @@ async function runCase(name, test) {
   };
   let browser;
   try {
+    if (!name.startsWith('v6-')) await request(control.app.base, '/api/jira/settings', { auto_dottie: false });
     browser = await launchChrome(root, directory);
     report.browser ??= await browser.evaluate('navigator.userAgent');
     await browser.navigate(`${control.app.base}/`);
@@ -346,6 +359,7 @@ const workflows = {
   'routing-clock': withHelpers(routingAndClock), reviewer: withHelpers(reviewer), walkthrough: withHelpers(walkthrough),
   'v4-routing': withHelpers(routingV4), 'v4-evidence': withHelpers(evidenceV4), 'jira-opt-in': withHelpers(jiraOptIn),
   'v5-fresh': withHelpers(freshLearning),
+  'v6-evidence': withHelpers(slackEvidenceV6), 'v6-automation': withHelpers(jiraAutomationV6),
 };
 for (const caseName of requestedCases) assert.ok(Object.hasOwn(workflows, caseName), `Unknown verification case ${caseName}`);
 for (const [name, test] of Object.entries(workflows)) {

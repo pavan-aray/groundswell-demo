@@ -268,6 +268,7 @@ export async function walkthrough(browser, { app, directory }, h) {
   assert.equal(run.eligible, 0);
   await h.contains(browser, 'Manual review');
   await browser.screenshot(join(directory, 'clean-manual-scan.png'));
+  await request(app.base, '/api/jira/settings', { auto_dottie: false }, {'X-Groundswell-Workspace': started.workspace_id});
   const clean = await h.jira(browser, 'Where can I get access to Claude?');
   assert.ok(clean.ticket.key);
   const saved = await request(app.base, '/api/sources', undefined, {'X-Groundswell-Workspace': started.workspace_id});

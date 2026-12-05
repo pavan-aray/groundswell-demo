@@ -162,6 +162,10 @@ hr { border: 0; border-top: 1px solid var(--faint); margin: 16px 0; }
 .callout.private { border-color: #e2d7f4; background: #f8f4ff; }
 .callout.jira-baseline { border-color: var(--faint); background: #f8fafd; }
 .jira-dottie-progress { margin-top: 8px; color: #3c567f; font-weight: 650; }
+.jira-settings { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 16px; padding: 10px 16px; border-bottom: 1px solid var(--faint); background: #f8fafd; }
+.jira-settings label { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 680; }
+.jira-settings input { width: 15px; height: 15px; margin: 0; flex: none; }
+.jira-auto-waiting::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 6px; border: 2px solid #b8c9ec; border-top-color: #214da5; border-radius: 50%; animation: spin .75s linear infinite; }
 .jira-instructions-status { padding-top: 8px; border-top: 1px solid #e2d7f4; }
 .jira-route-preview { margin-top: 9px; padding: 9px 10px; border: 1px solid #dce5f4; border-radius: 7px; background: white; }
 .jira-route-preview h5 { margin: 0; font-size: 12px; }
@@ -228,6 +232,18 @@ dl.evidence { display: grid; grid-template-columns: minmax(100px, .32fr) minmax(
 .routing-meta strong { color: #2d466e; }
 .approval-controls { display: grid; gap: 5px; margin-top: 3px; }
 .analyst-evidence { scroll-margin-top: 16px; }
+.evidence-editor { margin-top: 9px; padding: 12px; border: 1px solid #b6c8e4; border-radius: 9px; background: #f5f8ff; }
+.evidence-editor-intro { color: #365475; font-size: 12px; }
+.evidence-editor-fields { min-width: 0; gap: 8px; }
+.resolution-field { display: grid; gap: 4px; min-width: 0; }
+.resolution-field-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 7px; }
+.resolution-field-heading .pill { padding: 0 7px; min-height: 19px; }
+.evidence-editor .resolution-field { padding: 8px; border: 1px solid #d7e1f0; border-radius: 7px; background: white; }
+.evidence-editor .evidence-field-needed { border-color: #e1c995; background: #fffaf0; }
+.evidence-editor .resolution-field:focus-within { border-color: #4e7bc6; }
+.evidence-editor .resolution-field input, .evidence-editor .resolution-field select, .evidence-editor .resolution-field textarea { border-color: #9db2d0; }
+.evidence-editor .resolution-field textarea[name="steps"] { min-height: 94px; }
+.evidence-field-detail { margin: 0; color: #70511f; }
 .schedule-details { border-bottom: 1px solid var(--faint); }
 .schedule-details summary { cursor: pointer; padding: 8px 16px; color: #2d466e; font-size: 12px; font-weight: 650; }
 .schedule-details > div { padding: 0 16px 10px; }

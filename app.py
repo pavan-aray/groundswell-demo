@@ -10,7 +10,7 @@ import sys
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
@@ -28,6 +28,7 @@ ROUTES = {
     "/api/slack/retry": "slack_retry",
     "/api/slack/handoff": "slack_handoff",
     "/api/jira/create": "jira_create",
+    "/api/jira/settings": "jira_set_settings",
     "/api/jira/ask": "jira_ask",
     "/api/jira/assign": "jira_assign",
     "/api/jira/send": "jira_send",
@@ -80,7 +81,7 @@ class Walkthroughs:
         route = SheetRouter(directory / "routing", enable_live=False, snapshot_dir=source.snapshot_dir) if source else None
         demo = Demo(Store(directory / "demo.sqlite3", start_paused=True), self.rehearsal.dottie, route)
         self.active[workspace_id] = demo
-        Thread(target=demo.review_loop, name="walkthrough-review", daemon=True).start()
+        demo.start_background()
         return demo
 
     def stop(self):
@@ -267,6 +268,7 @@ def verify_sheet_handoffs(demo):
     directory = ROOT / "verification" / "runs" / key / "state"
     directory.mkdir(parents=True, exist_ok=False)
     probe = Demo(Store(directory / "demo.sqlite3"), demo.dottie, demo.router)
+    probe.jira_set_settings({"auto_dottie": False})
 
     def fresh_handoff(application):
         result = probe.jira_create({"text": f"I need access to {application}", "event_id": uuid4().hex})
@@ -340,7 +342,7 @@ def main():
     walkthroughs = Walkthroughs(demo)
     try:
         with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(demo, args.port, walkthroughs)) as server:
-            Thread(target=demo.review_loop, name="knowledge-review", daemon=True).start()
+            demo.start_background()
             print(f"Groundswell support demo · http://127.0.0.1:{args.port}", flush=True)
             print(f"Fictional state · {state_dir}", flush=True)
             server.serve_forever()

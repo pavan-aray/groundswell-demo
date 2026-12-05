@@ -1,10 +1,11 @@
 """Local support workflows and the approved-knowledge boundary."""
 
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from uuid import uuid4
 
 from dottie import DottieUnavailable
@@ -23,6 +24,7 @@ JIRA_INTAKE = "Jira Intake"
 JIRA_INTAKE_TEXT = "Request received. An analyst should review the details and determine the next step."
 MODEL_NAME = "qwen3:1.7b"
 RESOLUTION_KINDS = {"reusable", "permission", "unconfirmed", "article_miss", "routing_only"}
+LOG = logging.getLogger(__name__)
 
 
 class DemoError(Exception):
@@ -115,6 +117,10 @@ def proposal_gaps(proposal, source, *, archived=False):
     return evidence_gaps(resolution, proposal.get("draft"))
 
 
+def jira_settings(data):
+    return {"auto_dottie": data.get("jira_settings", {}).get("auto_dottie", True)}
+
+
 def public(data, **extra):
     active = {source_identity(ticket): ticket for ticket in data["tickets"] if ticket.get("resolution")}
     archived = {source_identity(ticket): ticket for ticket in archived_tickets(data)}
@@ -163,7 +169,7 @@ def public(data, **extra):
     if extra.get("proposal"):
         extra["proposal"] = proposals[extra["proposal"]["id"]]
     state = {key: value for key, value in data.items() if key not in {"generation", "counters", "archive"}}
-    return {"state": state | {"tickets": tickets, "archived_tickets": list(archived.values()),
+    return {"state": state | {"tickets": tickets, "archived_tickets": list(archived.values()), "jira_settings": jira_settings(data),
                              "proposals": list(proposals.values())}, **extra}
 
 
@@ -509,6 +515,7 @@ class Demo:
         self.dottie = dottie
         self.router = router
         self.wake_review = Event()
+        self.wake_jira = Event()
         self.stopping = Event()
         self.consult_lock = Lock()
         self.consults = set()
@@ -572,9 +579,14 @@ class Demo:
             category = "general inquiry"
         return self.routing(context, classification.get("application", ""), category, intent=guide_intent(latest))
 
+    def start_background(self):
+        Thread(target=self.review_loop, name="knowledge-review", daemon=True).start()
+        Thread(target=self.automatic_jira_loop, name="automatic-jira-consultation", daemon=True).start()
+
     def stop(self):
         self.stopping.set()
         self.wake_review.set()
+        self.wake_jira.set()
 
     def review_loop(self):
         while not self.stopping.is_set():
@@ -589,6 +601,45 @@ class Demo:
                 delay = max(0, min(delay, (due - now()).total_seconds()))
             self.wake_review.wait(delay)
             self.wake_review.clear()
+
+    def automatic_jira_loop(self):
+        while not self.stopping.is_set():
+            self.wake_jira.clear()
+            data = self.store.read()
+            job = next((ticket for ticket in reversed(data["tickets"])
+                        if (ticket.get("dottie_automation") or {}).get("status") == "queued"), None)
+            if not job:
+                self.wake_jira.wait(60)
+                continue
+            generation = data["generation"]
+            key, event = job["key"], job["dottie_automation"]["event_id"]
+            try:
+                if job["status"] == "open":
+                    self.consult_jira(key, event, automatic_generation=generation)
+                else:
+                    self.finish_automatic_job(generation, key, event, "cancelled")
+            except DemoError:
+                self.finish_automatic_job(generation, key, event, "cancelled")
+            except Exception:
+                LOG.exception("Automatic Dottie consultation failed for a local ticket")
+                self.finish_automatic_job(generation, key, event, "failed")
+
+    def finish_automatic_job(self, generation, key, event, status):
+        with self.store.edit() as data:
+            if data["generation"] != generation:
+                return
+            ticket = next((item for item in data["tickets"] if item["key"] == key), None)
+            automation = (ticket or {}).get("dottie_automation") or {}
+            if automation.get("event_id") == event and automation.get("status") == "queued":
+                automation.update(status=status, finished_at=stamp())
+
+    def jira_set_settings(self, body):
+        enabled = body.get("auto_dottie")
+        if type(enabled) is not bool:
+            raise DemoError("Choose whether new Jira requests should consult Dottie automatically.")
+        with self.store.edit() as data:
+            data.setdefault("jira_settings", {})["auto_dottie"] = enabled
+            return public(data)
 
     def slack_thread(self, body):
         with self.store.edit() as data:
@@ -724,16 +775,32 @@ class Demo:
                 ticket["event_id"] = event
                 ticket["request_context_text"] = context
                 ticket["jira_response"] = {"text": JIRA_INTAKE_TEXT, "at": ticket["created_at"], "simulated": True}
-            return public(data, ticket=ticket)
+                if jira_settings(data)["auto_dottie"]:
+                    ticket["dottie_automation"] = {"event_id": uuid4().hex, "status": "queued", "queued_at": stamp()}
+            result = public(data, ticket=ticket)
+        if (ticket.get("dottie_automation") or {}).get("status") == "queued":
+            self.wake_jira.set()
+        return result
 
     def jira_ask(self, body):
         key = field(body, "key", limit=32)
         event = field(body, "event_id", required=False, limit=128)
+        return self.consult_jira(key, event)
+
+    def consult_jira(self, key, event, *, automatic_generation=None):
         with self.consult_lock:
             data = self.store.read()
+            if automatic_generation is not None:
+                assert_generation(data, automatic_generation)
             ticket = entry(data, "tickets", key)
             if ticket["origin"] != "jira" or ticket["status"] != "open":
                 raise DemoError("Open a Jira-originated request to consult Dottie.", 409)
+            automation = ticket.get("dottie_automation") or {}
+            if automatic_generation is not None:
+                if automation.get("event_id") != event or automation.get("status") != "queued":
+                    return public(data, ticket=ticket)
+            elif automation.get("status") == "queued":
+                return public(data, ticket=ticket, pending=True)
             if event and any(request.get("event_id") == event for request in ticket.get("model_requests", [])):
                 return public(data, ticket=ticket)
             consultation = (data["generation"], key)
@@ -741,12 +808,12 @@ class Demo:
                 return public(data, ticket=ticket, pending=True)
             self.consults.add(consultation)
         try:
-            return self.answer_jira(ticket, data["generation"], event)
+            return self.answer_jira(ticket, data["generation"], event, automatic=automatic_generation is not None)
         finally:
             with self.consult_lock:
                 self.consults.discard(consultation)
 
-    def answer_jira(self, ticket, generation, event):
+    def answer_jira(self, ticket, generation, event, *, automatic=False):
         started = stamp()
         question, history = jira_request_context(ticket)
         classification = self.classify(question, history)
@@ -756,11 +823,16 @@ class Demo:
             ticket = entry(data, "tickets", ticket["key"])
             answer = answer_with_guide(data, classification, question, "jira", decision)
             answer["employee_draft"] = employee_safe_draft(answer)
-            answer.update(consulted_at=started, consulted_by=data["actors"]["analyst"])
+            answer.update(
+                consulted_at=started, consulted_by=JIRA_INTAKE if automatic else data["actors"]["analyst"],
+                consultation_mode="automatic" if automatic else "manual",
+            )
             if event:
                 answer["event_id"] = event
             ticket["suggestion"] = answer
             ticket.setdefault("model_requests", []).append(answer)
+            if automatic:
+                ticket["dottie_automation"].update(status="completed", finished_at=stamp())
             return public(data, ticket=ticket)
 
     def jira_assign(self, body):
@@ -1051,8 +1123,10 @@ class Demo:
     def reset(self, body):
         self.store.backup()
         with self.store.edit() as data:
+            settings = jira_settings(data)
             data.clear()
             data.update(seed(self.store.start_paused))
+            data["jira_settings"] = settings
             result = public(data)
         self.wake_review.set()
         return result

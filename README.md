@@ -23,7 +23,7 @@ Open [the local demo](http://127.0.0.1:8765). The default launch checks local Ol
 Use **Start clean walkthrough** in the sidebar for a separate empty SQLite database with a paused review schedule. Use **Return to rehearsal** to switch back. You can also work directly in rehearsal with your own tickets.
 
 1. Open **Jira → Create your first Jira request** or **New Jira request**, enter “i need access to Claude Ai”, and create it. Jira Intake displays its ordinary simulated response.
-2. Click **Use Dottie**. Compare the two private panels. The Dottie panel shows the matched provisioning team, guide source and row, and the separate published-instructions status. **Route to** changes the ticket's owner only when clicked. You can continue the workflow from Jira Intake.
+2. With **Consult Dottie automatically for new Jira requests** checked, Dottie runs on intake. The private Dottie panel shows the matched provisioning team, guide source and row, and the separate published-instructions status. **Route to** changes the ticket's owner only when clicked. You can continue the workflow from Jira Intake.
 3. Open **Reply to employee**. Edit the employee-safe wording or enter your own. **Send reply to employee** adds the exact text to the simulated conversation. Select **Simulate employee confirmation** or **Simulate employee follow-up** to record the employee's words.
 4. Open **Document resolution** and enter the verified steps and actual confirmation. You can select the recorded confirmation from this ticket. **Resolve and flag for Dottie review** saves the resolution and opens a linked proposal for review, including any missing proof.
 5. In **Knowledge review**, follow **Add missing evidence** if needed. Fill the prefilled source form and choose **Save and resubmit to reviewer** to return directly to that proposal. Select **Approve and publish** to make the reviewed revision available to fresh Slack requests and new Jira consultations.
@@ -34,13 +34,13 @@ Expand **Review schedule** in Knowledge review to enable, pause, or change the i
 
 Flagging a resolved Jira ticket creates a linked proposal in the assigned local reviewer's queue. **Approve and publish** stays visible on pending proposals, with a separate explanation for each blocker. If the service is known and only applicability is missing, the reviewer sees “Which requests does this fix apply to?” A contact, bare hostname, or routing note is insufficient evidence of a reusable fix.
 
-From a proposal, click **Add missing evidence** to open its source ticket, or choose **Request evidence** or **Return to analyst** to put the request in Jira's **Evidence requests** queue. Open **Add missing evidence** on that ticket. Record the app, which requests the fix applies to, the verified steps, and the employee's actual confirmation. Click **Save and resubmit to reviewer**. Follow the proposal link back to Knowledge review and choose **Approve and publish** once it is enabled. The app rechecks the same linked proposal, preserves the original evidence and reviewer edits, and records each request, resubmission, approval, and rejection. All queue activity is simulated.
+From a proposal, click **Add missing evidence** to open its editable source form, or open the linked ticket from Jira's **Evidence requests** queue. The Jira ticket also has an evidence-edit action when its source still has missing proof. Record the app, which requests the fix applies to, the verified steps, and the employee's actual confirmation. **Save and resubmit** returns directly to the same proposal. Choose **Approve and publish** once it is enabled. The app preserves the previous evidence and reviewer edits and records each request, resubmission, approval, and rejection. All queue activity is simulated.
 
 ## Present the shared integration from Jira
 
-1. In **Jira**, click **New Jira request**, enter a question covered by a published article, and select **Create ticket**. Point out the ordinary simulated response and the intake owner.
-2. Click **Use Dottie**. Compare the original response and the separate private Dottie suggestion on the same ticket. The suggestion shows the approved wording and revision. Open **Request diagnostics** to show the local model outcome. A request with no published match or a model connection failure has a distinct result.
-3. Leave the replies untouched to show that consultation keeps the ticket open, leaves ownership unchanged, and sends no employee reply. Sending a reply and guide-based handoff are separate analyst actions.
+1. For a manual comparison, uncheck **Consult Dottie automatically for new Jira requests**. Create a request and show the ordinary simulated Jira response. Then click **Use Dottie** to fill the separate private suggestion panel.
+2. Check the setting again and create another Jira request. The private result appears automatically. The checkbox is on by default, applies to new Jira requests, and is saved in the current workspace across restarts and resets. The original Jira response remains visible for comparison.
+3. Open **Request diagnostics** to show the local model outcome. Consultation keeps the ticket open, leaves ownership unchanged, and sends no employee reply. Sending a reply and guide-based handoff are separate analyst actions.
 4. Ask about the same topic in Slack to show both channels use the same local service, Qwen model, and approved knowledge. A Jira ticket created from a Slack handoff carries the request and routing evidence without a second automatic model consultation.
 
 ## Data sources
@@ -78,6 +78,8 @@ To run the latest flows together, use `routing-clock reviewer walkthrough` after
 For the Jira comparison and evidence presenter flow, use `v4-routing v4-evidence jira-opt-in` after the endpoint. The tests read their expected routing facts from the ignored local guide export. They check pending and approved guidance, named provisioning and support owners, guide notes and contact replies, and actual Ollama call counts on isolated fictional state. The latest three-case run passed ten browser checks.
 
 Use `v5-fresh` to verify empty Jira on restart and review, a Jira-created request, routing parity with Slack, a reply and real recorded simulation evidence, resolution, approval, and retrieval of one revision. Earlier regression cases that need a fictional source inject it explicitly into their isolated databases.
+
+Use `v6-evidence v6-automation` to verify actual keyboard and pointer entry on the evidence form, automatic consultation, and manual comparison mode. These cases exercise separate local databases.
 
 The prior three-case run passed nine Chrome assertions with OAuth absent. It covered contact-only snapshot routing, direct and Qwen clock diagnostics, both clock-side-question handoffs, reviewer evidence requests and decisions, and walkthrough isolation.
 
