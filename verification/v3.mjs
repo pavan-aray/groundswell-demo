@@ -253,8 +253,7 @@ export async function walkthrough(browser, { app, directory }, h) {
   await until(async () => (await browser.text('demo-mode')).trim() === 'Rehearsal', 'rehearsal to finish rendering');
   const started = await clickPost(browser, 'walkthrough-start', '/api/walkthrough/start', 'start independent walkthrough', h);
   assert.ok(started.workspace_id);
-  assert.deepEqual(started.state.tickets.map(ticket => ticket.key), ['GW-101']);
-  assert.equal(started.state.tickets[0].status, 'resolved');
+  assert.deepEqual(started.state.tickets, []);
   assert.ok(!started.state.tickets.some(ticket => ticket.question === rehearsalMarker.ticket.question));
   assert.deepEqual(started.state.proposals, []);
   assert.ok(started.state.slack_threads.every(thread => thread.messages.length === 0));
@@ -265,7 +264,8 @@ export async function walkthrough(browser, { app, directory }, h) {
   await h.contains(browser, 'paused');
   await browser.screenshot(join(directory, 'clean-before-scan.png'));
   const run = await h.runManualReview(browser);
-  assert.equal(run.created, 1);
+  assert.equal(run.created, 0);
+  assert.equal(run.eligible, 0);
   await h.contains(browser, 'Manual review');
   await browser.screenshot(join(directory, 'clean-manual-scan.png'));
   const clean = await h.jira(browser, 'Where can I get access to Claude?');
@@ -277,10 +277,10 @@ export async function walkthrough(browser, { app, directory }, h) {
   const savedState = cleanState.state || cleanState;
   assert.ok(savedState.tickets.some(ticket => ticket.question === clean.ticket.question));
   assert.equal(savedState.schedule.enabled, false);
-  assert.equal(savedState.proposals.length, 1);
+  assert.equal(savedState.proposals.length, 0);
   await browser.click('walkthrough-return');
   await until(async () => (await browser.text('demo-mode')).trim() === 'Rehearsal', 'return to rehearsal state');
   assert.deepEqual(await h.state(app), rehearsal);
   assert.deepEqual(await readFile(rehearsalSources.storage_path), rehearsalFile);
-  h.passed('Clean walkthrough starts with only the fictional source and a paused schedule, permits manual review, and leaves rehearsal byte-for-byte unchanged');
+  h.passed('Clean walkthrough starts empty with a paused schedule, stays empty after review, and leaves rehearsal byte-for-byte unchanged');
 }

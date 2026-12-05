@@ -65,7 +65,7 @@ async function stopChild(child) {
   await until(() => child.exitCode !== null || child.signalCode !== null, 'child process shutdown', 20_000);
 }
 
-export async function launchApp(root, directory, { ollamaUrl, port = undefined, extraArgs = [] }) {
+export async function launchApp(root, directory, { ollamaUrl, port = undefined, extraArgs = [], legacyFixture = false }) {
   port ??= await freePort();
   const base = `http://127.0.0.1:${port}`;
   const python = process.env.GROUNDSWELL_TEST_PYTHON || (process.platform === 'win32' ? 'C:\\Python312\\python.exe' : 'python3');
@@ -73,6 +73,11 @@ export async function launchApp(root, directory, { ollamaUrl, port = undefined, 
     '--state-dir', join(directory, 'state'), '--ollama-url', ollamaUrl, ...extraArgs], root, directory, 'app');
   try {
     await until(() => request(base, '/api/state'), 'the demo server to start');
+    if (legacyFixture) {
+      const fixture = await startChild(python, ['-B', 'verification/seed_legacy_fixture.py', join(directory, 'state', 'demo.sqlite3')], root, directory, 'fixture');
+      await until(() => fixture.exitCode !== null || fixture.signalCode !== null, 'the isolated legacy fixture');
+      if (fixture.exitCode !== 0) throw new Error(await readFile(join(directory, 'fixture.log'), 'utf8'));
+    }
     return { base, port, stop: () => stopChild(child), child };
   } catch (error) {
     await stopChild(child);

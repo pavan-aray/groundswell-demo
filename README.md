@@ -1,6 +1,6 @@
 # Groundswell support demo
 
-A local replay of how confirmed fixes become shared guidance for Slack Dottie and the Jira analyst. A new state starts with zero published articles and one fictional, unflagged resolution on `GW-101`. Launching against an existing state preserves its records.
+A local demo of how confirmed fixes become shared guidance for Slack Dottie and the Jira analyst. Fresh state and resets start with zero Jira tickets, proposals, and published articles. The historical reconstruction at the top of the page is context. The issued replay ticket is no longer seeded.
 
 ## Setup and launch
 
@@ -18,22 +18,21 @@ py -3.12 -B app.py
 
 Open [the local demo](http://127.0.0.1:8765). The default launch checks local Ollama on port 11434 for the model. It can also use or start the portable CPU runtime on port 11435. Model diagnostics in the top bar shows whether the model is ready. On the first request, Ollama may need to load it into memory. Close the demo with Ctrl+C in its launch terminal.
 
-## Three-minute walkthrough
+## Jira analyst walkthrough
 
-Click **Start clean walkthrough** in the sidebar. It creates a separate fictional database with no proposals and a paused review schedule. Click **Return to rehearsal** whenever you want to switch back to the existing records in this browser tab.
+Use **Start clean walkthrough** in the sidebar for a separate empty SQLite database with a paused review schedule. Use **Return to rehearsal** to switch back. You can also work directly in rehearsal with your own tickets.
 
-1. Read **Reconstructed from support cases**. In **Slack**, send “Where’s Groundswell?” Dottie offers **Get IT help**. In **Jira**, select **New Jira request** and submit the same question. The ticket starts in **Jira Intake** and shows **Jira agent response · simulated**. Click **Use Dottie** to see the missing-guidance result under **Dottie suggestion · private**.
-2. Open **Knowledge review** and click **Run review now**. Open the proposal from **GW-101** and check the employee confirmation beside the instructions. The source link opens the fictional ticket and its assignment history. Run review again and check for zero new proposals and zero duplicates.
-3. Click **Edit** and change one sentence. For example, append “Use your usual work sign-in.” to the first line. Save with **Save draft**. Send fresh requests in Slack and Jira to confirm they still offer handoff. Return to the proposal and click **Approve and publish**.
-4. Start **New thread** in Slack and send “Where do I find the donation matching app?” Create another Jira request for “How do I find Groundswell in Okta?” and click **Use Dottie**. Compare the exact edited instructions and **KB-001 · Revision 1** in both channels. Slack shows an employee-visible reply. Jira keeps both responses private until the analyst explicitly sends one.
-5. In that successful Slack thread, send “I don’t see People Incorporated Apps.” Click **Get IT help** and open the resulting ticket link. Look for the original question, the failed step in the employee’s wording, and its assignment to **Demo Service Desk**. A repeated handoff reuses the ticket.
-6. Optionally use **Edit as draft** on the published article and confirm the previous revision still answers fresh requests while the edit is pending. **Retire article** removes it from fresh answers and retains its revision history. **Reset demo data** backs up this instance's SQLite state in its `backups/` subdirectory and restores the fictional starting state.
+1. Open **Jira → Create your first Jira request** or **New Jira request**, enter “i need access to Claude Ai”, and create it. Jira Intake displays its ordinary simulated response.
+2. Click **Use Dottie**. Compare the two private panels. The Dottie panel shows the matched provisioning team, guide source and row, and the separate published-instructions status. **Route to** changes the ticket's owner only when clicked. You can continue the workflow from Jira Intake.
+3. Open **Reply to employee**. Edit the employee-safe wording or enter your own. **Send reply to employee** adds the exact text to the simulated conversation. Select **Simulate employee confirmation** or **Simulate employee follow-up** to record the employee's words.
+4. Open **Document resolution** and enter the verified steps and actual confirmation. You can select the recorded confirmation from this ticket. **Resolve and flag for Dottie review** saves the resolution and opens a linked proposal for review, including any missing proof.
+5. In **Knowledge review**, follow **Add missing evidence** if needed. Fill the prefilled source form and choose **Save and resubmit to reviewer** to return directly to that proposal. Select **Approve and publish** to make the reviewed revision available to fresh Slack requests and new Jira consultations.
 
-Expand **Review schedule** in Knowledge review to enable, pause, or change the interval. **Run review now** invokes the same job. In a clean walkthrough, the historical source stays available and its proposal first appears when you run the scan or enable and wait for the timer.
+Expand **Review schedule** in Knowledge review to enable, pause, or change the interval. **Run review now** invokes the same job and discovers verified, eligible resolutions from that database. A fresh or reset instance has no resolution to discover. **Reset demo data** saves a SQLite backup in the workspace's `backups/` directory before clearing active records.
 
 ## Evidence and reviewer decisions
 
-Flagging a resolved Jira ticket creates a linked proposal in the assigned local reviewer's queue. **Approve and publish** stays visible on pending proposals, with an explanation when it is disabled. The proposal lists any missing application scope, reusable steps, employee confirmation, or reusable resolution type. A contact, bare hostname, or routing note is insufficient evidence of a reusable fix.
+Flagging a resolved Jira ticket creates a linked proposal in the assigned local reviewer's queue. **Approve and publish** stays visible on pending proposals, with a separate explanation for each blocker. If the service is known and only applicability is missing, the reviewer sees “Which requests does this fix apply to?” A contact, bare hostname, or routing note is insufficient evidence of a reusable fix.
 
 From a proposal, click **Add missing evidence** to open its source ticket, or choose **Request evidence** or **Return to analyst** to put the request in Jira's **Evidence requests** queue. Open **Add missing evidence** on that ticket. Record the app, which requests the fix applies to, the verified steps, and the employee's actual confirmation. Click **Save and resubmit to reviewer**. Follow the proposal link back to Knowledge review and choose **Approve and publish** once it is enabled. The app rechecks the same linked proposal, preserves the original evidence and reviewer edits, and records each request, resubmission, approval, and rejection. All queue activity is simulated.
 
@@ -48,7 +47,9 @@ From a proposal, click **Add missing evidence** to open its source ticket, or ch
 
 Slack, Jira, and the knowledge review table are simulated. SQLite stores the rehearsal threads, assignments, and review history at `state/demo.sqlite3`. The model interprets the employee's wording and recent messages through Ollama on loopback. The app uses that intent and the evidence in the request to select the application's active approved revision. Reviewer titles and instructions remain editable, and titles do not control retrieval scope.
 
-**Data sources** shows the current SQLite path, local guide snapshot, optional private Sheet, and latest access result. The app uses a successful live Sheet read when available and otherwise routes from the downloaded local snapshot. The source, version, matched row, and guide-listed owner or contact appear on the ticket. A contact-only result leaves the guide owner blank and keeps the contact distinct from an access approver. The **Demo Service Desk** queue can hold these cases and cases with no matching service or an unavailable guide.
+**Data sources** labels **Approved knowledge — local SQLite** with the active database path and **Routing guide — Google Sheet or local snapshot** with the guide source and latest access result. The source, version, matched row, and guide-listed owner or contact appear on the ticket. The **Demo Service Desk** queue can hold contact-only cases and cases with no matching service or an unavailable guide.
+
+The shipped replay is recognized through its resolution identity and historical provenance. Startup removes untouched generated records, preserves authored records and published revisions, and makes retained source history available through archived source links. Ticket and proposal display numbers are preserved independently of cleanup.
 
 The guide can answer contact, scope, and routing questions. For a notes-only row, the employee sees the original notes with source metadata in a separate view. Access and technical handoffs use their respective owner columns. A guide lookup supplies routing facts and leaves reusable procedures under the article approval workflow.
 
@@ -75,6 +76,8 @@ node verification/run.mjs http://127.0.0.1:11435
 To run the latest flows together, use `routing-clock reviewer walkthrough` after the endpoint. They use isolated state and the local guide with live Sheets disabled. The routing test reads its expected contact from the ignored local guide export, or from `GROUNDSWELL_TEST_IAC_CONTACT` when an export is unavailable. The reviewer test accepts a local bare-address example through `GROUNDSWELL_TEST_BARE_ADDRESS` and otherwise uses a fictional address.
 
 For the Jira comparison and evidence presenter flow, use `v4-routing v4-evidence jira-opt-in` after the endpoint. The tests read their expected routing facts from the ignored local guide export. They check pending and approved guidance, named provisioning and support owners, guide notes and contact replies, and actual Ollama call counts on isolated fictional state. The latest three-case run passed ten browser checks.
+
+Use `v5-fresh` to verify empty Jira on restart and review, a Jira-created request, routing parity with Slack, a reply and real recorded simulation evidence, resolution, approval, and retrieval of one revision. Earlier regression cases that need a fictional source inject it explicitly into their isolated databases.
 
 The prior three-case run passed nine Chrome assertions with OAuth absent. It covered contact-only snapshot routing, direct and Qwen clock diagnostics, both clock-side-question handoffs, reviewer evidence requests and decisions, and walkthrough isolation.
 

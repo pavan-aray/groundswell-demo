@@ -162,6 +162,14 @@ hr { border: 0; border-top: 1px solid var(--faint); margin: 16px 0; }
 .callout.private { border-color: #e2d7f4; background: #f8f4ff; }
 .callout.jira-baseline { border-color: var(--faint); background: #f8fafd; }
 .jira-dottie-progress { margin-top: 8px; color: #3c567f; font-weight: 650; }
+.jira-instructions-status { padding-top: 8px; border-top: 1px solid #e2d7f4; }
+.jira-route-preview { margin-top: 9px; padding: 9px 10px; border: 1px solid #dce5f4; border-radius: 7px; background: white; }
+.jira-route-preview h5 { margin: 0; font-size: 12px; }
+.jira-route-preview .evidence { margin-top: 5px; }
+.jira-transcript { display: grid; gap: 11px; }
+.jira-conversation-entry { padding: 8px 9px; border: 1px solid var(--faint); border-radius: 8px; background: #f8fafd; }
+.jira-conversation-entry[data-kind="analyst"] { border-color: #cfe9df; background: #eef9f6; }
+.jira-composer { margin-top: 10px; padding: 10px; border: 1px solid #c7d2e2; border-radius: 8px; }
 .callout.sent { border-color: #cfe9df; background: #eef9f6; }
 .callout.warning { border-color: #efd9af; background: #fff8e9; }
 .callout h4 { margin-bottom: 5px; font-size: 13px; }

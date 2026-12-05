@@ -31,6 +31,7 @@ ROUTES = {
     "/api/jira/ask": "jira_ask",
     "/api/jira/assign": "jira_assign",
     "/api/jira/send": "jira_send",
+    "/api/jira/employee": "jira_employee",
     "/api/jira/resolve": "jira_resolve",
     "/api/jira/flag": "jira_flag",
     "/api/jira/resubmit": "jira_resubmit",

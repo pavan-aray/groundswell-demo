@@ -8,6 +8,7 @@ import { freePort, launchApp, launchChrome, request, until } from './chrome.mjs'
 import { assertMissing, conversation, flaggedLearning, scheduledLearning } from './workflows.mjs';
 import { reviewer, routingAndClock, walkthrough } from './v3.mjs';
 import { evidenceV4, jiraOptIn, routingV4 } from './v4.mjs';
+import { freshLearning } from './v5.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const runDirectory = join(root, 'verification', 'runs', `workflow-${Date.now()}`);
@@ -104,9 +105,10 @@ async function slack(browser, text, fresh = true) {
   return { thread, answer, record };
 }
 
-async function jiraIntake(browser, text) {
+async function jiraIntake(browser, text, { fromEmpty = false } = {}) {
   await selectView(browser, 'jira');
-  await browser.click('jira-new');
+  if (fromEmpty) await browser.clickSelector('[data-testid="jira-empty"] [data-testid="jira-new"]');
+  else await browser.click('jira-new');
   const from = browser.records.length;
   await browser.fill('jira-input', text);
   await browser.click('jira-create');
@@ -292,12 +294,13 @@ async function runCase(name, test) {
   await mkdir(directory, { recursive: true });
   const modelPort = ['outage', 'timeout', 'jira-opt-in'].includes(name) ? await freePort() : undefined;
   const config = { ollamaUrl: modelPort ? `http://127.0.0.1:${modelPort}` : ollamaUrl,
-    extraArgs: name === 'timeout' ? ['--no-sheet', '--model-timeout', '0.8'] : ['--no-sheet'] };
+    extraArgs: name === 'timeout' ? ['--no-sheet', '--model-timeout', '0.8'] : ['--no-sheet'],
+    legacyFixture: ['acceptance', 'timer', 'jira-opt-in'].includes(name) };
   const control = {
     directory, modelPort, app: await launchApp(root, directory, config),
     async restart() {
       await this.app.stop();
-      this.app = await launchApp(root, directory, { ...config, port: this.app.port });
+      this.app = await launchApp(root, directory, { ...config, port: this.app.port, legacyFixture: false });
     },
   };
   let browser;
@@ -342,6 +345,7 @@ const workflows = {
   conversation: withHelpers(conversation), outage, timeout,
   'routing-clock': withHelpers(routingAndClock), reviewer: withHelpers(reviewer), walkthrough: withHelpers(walkthrough),
   'v4-routing': withHelpers(routingV4), 'v4-evidence': withHelpers(evidenceV4), 'jira-opt-in': withHelpers(jiraOptIn),
+  'v5-fresh': withHelpers(freshLearning),
 };
 for (const caseName of requestedCases) assert.ok(Object.hasOwn(workflows, caseName), `Unknown verification case ${caseName}`);
 for (const [name, test] of Object.entries(workflows)) {
