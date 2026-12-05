@@ -1,0 +1,112 @@
+"""Application scope, conversation context, and support record titles."""
+
+import re
+import unicodedata
+
+
+GROUNDSWELL = "groundswell_access"
+APPLICATIONS = {
+    GROUNDSWELL: ("Groundswell", "employee donation matching", "matching gifts"),
+    "claude": ("Claude", "Claude AI", "Anthropic Claude"),
+    "aam": ("AAM", "Media Intelligence Center"),
+}
+GIVING = re.compile(r"\b(?:donat\w*|charit\w*|giving|gift\w*|non[ -]?profit\w*)\b", re.I)
+MATCH = re.compile(r"\b(?:match\w*|contribut\w*|employer|portal|app)\b", re.I)
+APPROVAL = re.compile(r"\b(?:manager|supervisor)\b.{0,90}\bapprov\w*|\bapprov\w*.{0,90}\b(?:manager|supervisor)\b", re.I | re.S)
+ACCESS_REQUEST = re.compile(r"\b(?:need|request|grant|get|obtain|enable|provide|require)\b.{0,60}\baccess\b|\baccess\s+request\b", re.I)
+FAILED_STEP = re.compile(r"\b(?:don['’]?t see|can['’]?t see|not showing|access denied|error|fails? to|won['’]?t open)\b", re.I)
+
+
+def normalized(text):
+    return " ".join(re.findall(r"[\w]+", unicodedata.normalize("NFKC", text).casefold()))
+
+
+def terms_in(text, term):
+    term = normalized(term)
+    return bool(term) and f" {term} " in f" {normalized(text)} "
+
+
+def explicit_topic(text):
+    found = [topic for topic, aliases in APPLICATIONS.items() if any(terms_in(text, alias) for alias in aliases)]
+    if len(found) == 1:
+        return found[0]
+    if not found and GIVING.search(text) and MATCH.search(text):
+        return GROUNDSWELL
+    return "unknown"
+
+
+def application_name(topic, fallback=""):
+    if topic in APPLICATIONS:
+        return APPLICATIONS[topic][0]
+    return fallback or (topic.replace("_", " ").title() if topic and topic != "unknown" else "")
+
+
+def resolution_topic(scope):
+    key = normalized(scope).replace(" ", "_")
+    if key in APPLICATIONS or key in {"", "unknown", "auto"}:
+        return key if key in APPLICATIONS else "unknown"
+    alias = next((topic for topic, aliases in APPLICATIONS.items()
+                  if any(normalized(scope) == normalized(name) for name in aliases)), None)
+    return alias or key
+
+
+def search_terms(topic, label):
+    return list(APPLICATIONS.get(topic, (label,))) if label else []
+
+
+def request_context(question, history, data=None):
+    topic = explicit_topic(question)
+    if topic == "unknown":
+        topic = next((found for text in reversed(history[-3:]) if (found := explicit_topic(text)) != "unknown"), "unknown")
+    if topic == "unknown" and data:
+        # Custom scopes come from existing case records. Draft/review text
+        # cannot enter the answering context.
+        known = {ticket.get("topic"): ticket.get("application") for ticket in data["tickets"]
+                 if ticket.get("topic") and ticket.get("application")}
+        for text in (question, *reversed(history[-3:])):
+            matches = [key for key, label in known.items() if terms_in(text, label)]
+            if len(matches) == 1:
+                topic = matches[0]
+                break
+    return topic
+
+
+def small_talk(text):
+    phrase = normalized(text.replace("’", "'"))
+    if re.fullmatch(r"(?:hi|hello|hey)(?: there| dottie)?", phrase):
+        return "greeting"
+    if re.fullmatch(r"(?:what(?: s| is) (?:the )?time(?: now)?|what time is it(?: now)?|current time|time now)", phrase):
+        return "clock"
+    return ""
+
+
+def request_type(question, history, intent):
+    if intent == "blocked" or FAILED_STEP.search(question):
+        return "technical problem"
+    if intent == "access" or any(ACCESS_REQUEST.search(text) for text in (question, *history[-3:])):
+        return "access request"
+    if intent == "directions":
+        return "directions"
+    return "general inquiry"
+
+
+def ticket_title(question, application="", category=""):
+    if application:
+        return {
+            "access request": f"Request {application} access",
+            "technical problem": f"Troubleshoot {application}",
+            "directions": f"Find {application}",
+        }.get(category, f"{application} support request")
+    title = " ".join(question.split())
+    return (title[:1].upper() + title[1:])[:110] or "Support request"
+
+
+def proposal_title(topic, label, steps, source_title):
+    if label and APPROVAL.search(steps):
+        return f"Request manager approval for {label} access"
+    if topic == GROUNDSWELL:
+        return "Access Groundswell for donation matching"
+    if label:
+        return f"Access {label}"
+    line = next((line.strip() for line in steps.splitlines() if line.strip()), source_title)
+    return ticket_title(line)

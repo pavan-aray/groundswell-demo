@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Groundswell support demo</title>
+  <link rel="icon" href="data:,">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#workspace">Skip to current workspace</a>
+  <div class="shell">
+    <aside class="rail" aria-label="Demo navigation">
+      <a class="brand" href="#slack" aria-label="Groundswell support demo home">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span><strong>Groundswell</strong><small>Support demo</small></span>
+      </a>
+      <nav class="nav" aria-label="Workspaces">
+        <p class="rail-label">Workspaces</p>
+        <a href="#slack" data-testid="nav-slack"><span class="nav-icon slack-icon" aria-hidden="true">#</span><span>Slack</span></a>
+        <a href="#jira" data-testid="nav-jira"><span class="nav-icon jira-icon" aria-hidden="true">◇</span><span>Jira</span></a>
+        <a href="#knowledge" data-testid="nav-knowledge"><span class="nav-icon knowledge-icon" aria-hidden="true">▤</span><span>Knowledge review</span></a>
+      </nav>
+      <div class="rail-bottom">
+        <span class="local-label"><span class="status-dot" aria-hidden="true"></span> Local simulation</span>
+        <a href="#sources" class="rail-button utility-link" data-testid="nav-sources"><span aria-hidden="true">▤</span> Data sources</a>
+        <button type="button" class="rail-button" data-action="reset-open" data-testid="reset-open"><span aria-hidden="true">↻</span> Reset demo data</button>
+      </div>
+    </aside>
+    <main class="main" id="main">
+      <header class="topbar">
+        <div class="breadcrumb"><span>Groundswell support</span><span aria-hidden="true">/</span><strong id="breadcrumb-current">Slack</strong></div>
+        <button type="button" class="model-button" data-action="model-open" data-testid="model-open"><span class="status-dot pending" id="model-dot" aria-hidden="true"></span><span id="model-label">Model diagnostics</span><span aria-hidden="true" class="details-arrow">↗</span></button>
+      </header>
+      <div class="page">
+        <div class="intro">
+          <h1>Groundswell support demo</h1>
+          <p>Follow one verified fix from a support case to both Dottie channels.</p>
+        </div>
+        <details class="history" open>
+          <summary><span>Reconstructed from support cases</span><span class="history-toggle" aria-hidden="true"></span></summary>
+          <div class="history-body">
+            <div class="timeline">
+              <article><time datetime="2026-11-20">Nov 20, 2026</time><h3>The path worked</h3><p>An employee confirmed <strong>Okta → People Incorporated Apps → Groundswell</strong> worked. The November ticket verifies the answer. Its Dottie handoff history is unknown.</p></article>
+              <article><time datetime="2026-12-02">Dec 2, 2026</time><h3>Slack opened a ticket</h3><p>Slack Dottie couldn’t find the instructions and opened a Jira ticket.</p></article>
+              <article><time datetime="2026-12-03">Dec 3, 2026</time><h3>Jira suggested a different fix</h3><p>Jira privately suggested creating a separate account with high confidence. The employee only received the analyst’s Okta instructions and confirmed they worked.</p></article>
+            </div>
+            <p class="history-note">Ellie confirmed the agents used different sources. She was developing a learning loop and proposed letting analysts flag useful fixes. The demo adds a shared answering service and a scheduled review of unflagged resolutions.</p>
+          </div>
+        </details>
+        <div id="notice" class="notice" role="status" hidden></div>
+        <div id="workspace" tabindex="-1" aria-label="Current workspace"><div class="surface loading" role="status">Loading fictional demo data…</div></div>
+      </div>
+    </main>
+  </div>
+  <dialog id="modal" aria-labelledby="modal-title"></dialog>
+</body>
+</html>
