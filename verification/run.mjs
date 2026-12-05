@@ -11,6 +11,7 @@ import { reviewer, routingAndClock, walkthrough } from './v3.mjs';
 import { evidenceV4, jiraOptIn, routingV4 } from './v4.mjs';
 import { freshLearning } from './v5.mjs';
 import { jiraAutomationV6, slackEvidenceV6 } from './v6.mjs';
+import { reviewerOverrideV7 } from './v7.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const runDirectory = join(root, 'verification', 'runs', `workflow-${Date.now()}`);
@@ -360,6 +361,7 @@ const workflows = {
   'v4-routing': withHelpers(routingV4), 'v4-evidence': withHelpers(evidenceV4), 'jira-opt-in': withHelpers(jiraOptIn),
   'v5-fresh': withHelpers(freshLearning),
   'v6-evidence': withHelpers(slackEvidenceV6), 'v6-automation': withHelpers(jiraAutomationV6),
+  'v7-override': withHelpers(reviewerOverrideV7),
 };
 for (const caseName of requestedCases) assert.ok(Object.hasOwn(workflows, caseName), `Unknown verification case ${caseName}`);
 for (const [name, test] of Object.entries(workflows)) {

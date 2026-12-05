@@ -65,6 +65,7 @@ let refreshSequence = 0;
 let statusSequence = 0;
 let modalType;
 let selectedDiagnostic;
+let overrideDecision;
 
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, char => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[char]);
@@ -698,6 +699,10 @@ function runSummary(run) {
 }
 
 function proposalLabel(item) {
+  if (!item.draft && item.active_revision &&
+      item.revisions?.some(entry => entry.number === item.active_revision && entry.approval_override)) {
+    return "Published with gaps";
+  }
   return reviewStatuses[item.review_status] ||
     (item.status === "published" && item.draft ? "Published + draft" : proposalStatus[item.status] || item.status);
 }
@@ -706,10 +711,12 @@ function awaitsAnalyst(item) {
   return ["needs_evidence", "returned_to_analyst"].includes(item.review_status);
 }
 
-function gapList(gaps, id = "") {
+const approvalGapLabel = gap => gap.code === "procedure" ? "Verified steps or fix" : gap.label || gap;
+
+function gapList(gaps, id = "", heading = "Evidence needed") {
   if (!gaps?.length) return "";
-  return `<div class="review-gaps"${test(id)}><strong>Evidence needed</strong>
-    <ul>${gaps.map(gap => `<li data-gap-code="${esc(gap.code)}"><span>${esc(gap.label || gap)}</span>${gap.detail ? `<p class="small">${esc(gap.detail)}</p>` : ""}</li>`).join("")}</ul>
+  return `<div class="review-gaps"${test(id)}><strong>${esc(heading)}</strong>
+    <ul>${gaps.map(gap => `<li data-gap-code="${esc(gap.code)}"><span>${esc(approvalGapLabel(gap))}</span>${gap.detail ? `<p class="small">${esc(gap.detail)}</p>` : ""}</li>`).join("")}</ul>
   </div>`;
 }
 
@@ -717,11 +724,12 @@ function reviewQueueItem(item, selected) {
   const title = item.draft?.title || item.revisions.find(entry => entry.number === item.active_revision)?.title || last(item.revisions)?.title || item.title;
   const waiting = awaitsAnalyst(item);
   const owner = item.assignee || (waiting ? state.actors.analyst : item.reviewer) || state.actors.reviewer;
+  const status = proposalLabel(item);
   return `<article class="review-queue-item${selected ? " selected" : ""}">
     <a href="${href("knowledge", item.id)}" class="queue-proposal" aria-current="${selected}" data-testid="proposal-link"><strong>${esc(title)}</strong><small>${esc(item.key)}</small></a>
-    <div class="pills">${pill(proposalLabel(item), waiting || item.draft ? "amber" : item.active_revision ? "green" : "")}</div>
+    <div class="pills">${pill(status, waiting || item.draft || status === "Published with gaps" ? "amber" : item.active_revision ? "green" : "")}</div>
     <p class="small queue-meta"><strong>Assigned to</strong> ${esc(owner)} <span aria-hidden="true">·</span> <a href="${proposalSourceHref(item)}">${esc(item.source_key)}${item.archived_source ? " · Archived" : ""}</a></p>
-    ${item.evidence_gaps?.length ? `<ul class="queue-gaps">${item.evidence_gaps.map(gap => `<li>${esc(gap.label || gap)}</li>`).join("")}</ul>` : ""}
+    ${item.evidence_gaps?.length ? `<ul class="queue-gaps">${item.evidence_gaps.map(gap => `<li>${esc(approvalGapLabel(gap))}</li>`).join("")}</ul>` : ""}
   </article>`;
 }
 
@@ -739,7 +747,8 @@ function proposalDetails(item, linkedRevision) {
   const canReview = !revision && Boolean(item.draft) && !waiting;
   const evidenceFormOpen = requestingEvidence?.id === item.id;
   const canPublish = canReview && item.publishable !== false && !item.evidence_gaps?.length && !isEditing && !evidenceFormOpen;
-  const blockers = item.evidence_gaps?.map(gap => gap.label).filter(Boolean).join(", ");
+  const canOverride = item.override_token && !revision && !isEditing && !evidenceFormOpen;
+  const blockers = item.evidence_gaps?.map(approvalGapLabel).filter(Boolean).join(", ");
   const sourceBlockers = item.evidence_gaps?.some(gap => !["source", "draft_steps"].includes(gap.code));
   const canAddEvidence = !item.archived_source && source?.linked_proposal?.id === item.id &&
     !revision && !isEditing && !evidenceFormOpen && (sourceBlockers || waiting);
@@ -754,6 +763,7 @@ function proposalDetails(item, linkedRevision) {
       ${canAddEvidence ? `<a class="button" href="${evidenceHref(source.key)}" data-testid="proposal-add-evidence">Add missing evidence</a>` : ""}
     </div>
     ${!canPublish ? `<p id="proposal-approval-reason" class="small" data-testid="proposal-approval-reason">${esc(approvalReason)}</p>` : ""}
+    ${canOverride ? `<div class="actions">${button("Approve and publish with gaps", "proposal-publish-with-gaps", "caution", "proposal-publish-with-gaps")}</div>` : ""}
   </div>` : "";
   const actions = isEditing || evidenceFormOpen ? "" : [
     !revision && !waiting && item.status !== "retired" ? button(item.draft ? "Edit" : "Edit as draft", "proposal-edit", "", "proposal-edit") : "",
@@ -776,7 +786,8 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
     <div class="actions"><button class="button primary" type="submit" data-testid="proposal-save">Save draft</button>${button("Cancel", "proposal-cancel")}</div>
   </form>`;
   const routeNote = item.trigger === "flag" || item.trigger === "manual_flag" ? "Analyst flagged the resolution" : "Review found the resolution in the handoff history";
-  const tagTone = waiting || item.draft ? "amber" : item.status === "published" ? "green" : item.status === "rejected" ? "red" : "";
+  const status = proposalLabel(item);
+  const tagTone = waiting || item.draft || status === "Published with gaps" ? "amber" : item.status === "published" ? "green" : item.status === "rejected" ? "red" : "";
   const statusNote = active && item.draft
     ? `Revision ${item.active_revision} stays active while the draft is reviewed.`
     : waiting ? "The assigned analyst can add evidence and resubmit on the source ticket."
@@ -784,11 +795,22 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
         : item.status === "rejected" ? "This draft was rejected."
           : item.draft && canPublish ? "Dottie can use these instructions after approval." : "";
   const revisionList = item.revisions.length ? `<ul class="clean-list">${[...item.revisions].reverse().map(entry =>
-    `<li class="event"><strong><a href="${href("knowledge", item.key, entry.number)}">Revision ${esc(entry.number)}</a></strong> ${entry.number === item.active_revision ? pill("Active", "green") : entry.retired_at ? pill("Retired") : entry.superseded_at ? pill("Superseded") : ""}<p class="small">Approved by ${esc(entry.approved_by)} · ${timestamp(entry.approved_at, true)}${entry.retired_at ? ` · retired ${timestamp(entry.retired_at, true)}` : ""}</p></li>`).join("")}</ul>` : '<p class="small">No approved revisions.</p>';
+    `<li class="event"><strong><a href="${href("knowledge", item.key, entry.number)}">Revision ${esc(entry.number)}</a></strong> ${entry.number === item.active_revision ? pill("Active", "green") : entry.retired_at ? pill("Retired") : entry.superseded_at ? pill("Superseded") : ""}
+    ${entry.approval_override ? `<span data-testid="revision-approval-override">${pill("Published with gaps", "amber")}</span>` : ""}
+    <p class="small">Approved by ${esc(entry.approved_by)} · ${timestamp(entry.approved_at, true)}${entry.retired_at ? ` · retired ${timestamp(entry.retired_at, true)}` : ""}</p></li>`).join("")}</ul>` : '<p class="small">No approved revisions.</p>';
+  const audit = visible.approval_override ? `<section class="approval-override-record" data-testid="proposal-published-with-gaps">
+    <h4>Published with gaps · Revision ${esc(visible.number)}</h4>
+    <p class="small">Approved by ${esc(visible.approved_by)} · ${timestamp(visible.approved_at, true)}</p>
+    ${!visible.topic || visible.topic === "unknown" ? '<p class="small">Dottie needs a scoped revision to retrieve this article.</p>' : ""}
+    ${gapList(visible.approval_override.evidence_gaps, "proposal-override-gaps", "Evidence missing at publication")}
+  </section>` : "";
   const decisionList = decisions.length ? `<div class="content" data-testid="proposal-decisions"><h4 class="section-title">Edits and decisions</h4><ul class="clean-list">
     ${[...decisions].reverse().map(entry => `<li class="event"><strong>${esc(reviewAction(entry.action))}</strong>
       <p class="small">${esc(entry.by || entry.actor)} · ${timestamp(entry.at, true)}</p>
       ${entry.detail ? copy(entry.detail) : ""}
+      ${entry.action === "Approved and published with gaps" ? `<details><summary class="small">Recorded evidence gaps</summary>
+        ${gapList(entry.evidence_gaps, "", "Evidence missing at publication")}
+      </details>` : ""}
       ${entry.draft || entry.updated_draft ? `<details><summary class="small">View ${entry.updated_draft ? "draft changes" : "draft at this decision"}</summary>
         ${entry.draft ? draftHistory(entry.draft, entry.updated_draft ? "Previous draft" : "Draft at decision") : ""}
         ${entry.updated_draft ? draftHistory(entry.updated_draft, "Updated draft") : ""}
@@ -796,7 +818,7 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
   </ul></div>` : "";
   return `<div class="content" data-testid="proposal-details">
     <div class="detail-head"><div><p>${esc(item.key)} · Source <a href="${proposalSourceHref(item)}">${esc(item.source_key)}${item.archived_source ? " · Archived" : ""}</a> · Reviewer ${esc(item.reviewer || state.actors.reviewer)}</p><h3 tabindex="-1">${esc(visible.title || item.title)}</h3></div>
-      ${pill(proposalLabel(item), tagTone)}</div>
+      ${pill(status, tagTone)}</div>
     ${statusNote ? `<p class="small spaced">${esc(statusNote)}</p>` : ""}
     <div class="proposal-columns spaced">
       <section class="evidence-card">
@@ -821,6 +843,7 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
         ${item.kind === "article_miss" && item.reference_article ? citation(item.reference_article) : ""}
       </section>
     </div>
+    ${audit}
   </div>
   <div class="content"><h4 class="section-title">Revision history</h4>${revisionList}</div>${decisionList}`;
 }
@@ -1091,6 +1114,58 @@ function showDialog(type, diagnostic = undefined) {
   }
 }
 
+function openOverrideDialog() {
+  const item = state.proposals.find(proposal => proposal.id === currentProposal);
+  if (modal.open || !item?.draft || !item.override_token || !item.evidence_gaps?.length) return;
+  overrideDecision = {id: item.id, override_token: item.override_token};
+  modalType = "publish-with-gaps";
+  modal.dataset.testid = "publish-with-gaps-dialog";
+  modal.setAttribute("aria-describedby", "publish-with-gaps-description");
+  const scoped = item.topic && item.topic !== "unknown";
+  modal.innerHTML = `<h2 id="modal-title">Approve and publish with gaps?</h2>
+    <p id="publish-with-gaps-description">${scoped
+      ? "The saved draft will become available to Slack and Jira. The revision will keep a record of these gaps."
+      : "The saved draft will be published as an unscoped revision. Dottie needs a scoped revision to retrieve it."}</p>
+    ${gapList(item.evidence_gaps, "publish-with-gaps-evidence", "Missing evidence")}
+    <p class="override-dialog-error" role="alert" data-testid="publish-with-gaps-error" hidden></p>
+    <div class="actions">
+      ${button("Cancel", "modal-close", "", "publish-with-gaps-cancel", "autofocus")}
+      ${button("Publish with gaps", "proposal-confirm-with-gaps", "caution", "publish-with-gaps-confirm")}
+    </div>`;
+  modal.showModal();
+}
+
+async function publishWithGaps(confirm) {
+  if (!modal.open || modalType !== "publish-with-gaps" || !overrideDecision) return;
+  const decision = overrideDecision;
+  const current = state.proposals.find(item => item.id === decision.id);
+  const cancel = modal.querySelector('[data-testid="publish-with-gaps-cancel"]');
+  const error = modal.querySelector('[data-testid="publish-with-gaps-error"]');
+  confirm.disabled = true;
+  if (current?.override_token !== decision.override_token) {
+    error.textContent = "The draft or evidence changed. Reopen publication with gaps to review it again.";
+    error.hidden = false;
+    cancel.focus();
+    return;
+  }
+  cancel.disabled = true;
+  confirm.textContent = "Publishing…";
+  const result = await perform(async () => accept(await api("review/approve-with-gaps", decision)), {
+    pending: "Publishing this draft with recorded evidence gaps…",
+    success: response => `${response.proposal.key} revision ${response.proposal.active_revision} published with gaps.`
+  });
+  if (result) {
+    modal.close();
+    workspace.querySelector('[data-testid="proposal-details"] h3')?.focus();
+  } else {
+    confirm.textContent = "Publish with gaps";
+    cancel.disabled = false;
+    error.textContent = notice.textContent || "Publication could not be saved.";
+    error.hidden = false;
+    cancel.focus();
+  }
+}
+
 async function perform(operation, {pending = "Updating local demo…", success = "", focus = "", renderView = true} = {}) {
   if (busy) return;
   busy = true;
@@ -1194,7 +1269,10 @@ function handleAction(action, element) {
   }
   if (action === "model-check") return void checkModel();
   if (action === "reset-open") return showDialog("reset");
-  if (action === "modal-close") return modal.close();
+  if (action === "modal-close") {
+    if (modalType !== "publish-with-gaps" || !busy) modal.close();
+    return;
+  }
   if (busy || !state) return;
   switch (action) {
     case "walkthrough-start":
@@ -1312,6 +1390,10 @@ function handleAction(action, element) {
       return perform(async () => accept(await api("review/approve", {id: currentProposal})), {
         success: result => `${result.proposal.key} revision ${result.proposal.active_revision} is published for Slack and Jira.`
       });
+    case "proposal-publish-with-gaps":
+      return openOverrideDialog();
+    case "proposal-confirm-with-gaps":
+      return publishWithGaps(element);
     case "article-retire":
       return perform(async () => accept(await api("review/retire", {id: currentProposal})), {
         success: "Article retired. New requests in both channels will skip it."
@@ -1528,6 +1610,17 @@ document.addEventListener("change", async event => {
   }
 });
 window.addEventListener("hashchange", renderRoute);
+modal.addEventListener("cancel", event => {
+  if (modalType === "publish-with-gaps" && busy) event.preventDefault();
+});
+modal.addEventListener("close", () => {
+  if (!modal.open && modalType === "publish-with-gaps") {
+    modalType = undefined;
+    overrideDecision = undefined;
+    modal.removeAttribute("data-testid");
+    modal.removeAttribute("aria-describedby");
+  }
+});
 
 try {
   try {

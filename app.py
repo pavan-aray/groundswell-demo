@@ -42,6 +42,7 @@ ROUTES = {
     "/api/review/request-evidence": "review_request_evidence",
     "/api/review/reject": "review_reject",
     "/api/review/approve": "review_approve",
+    "/api/review/approve-with-gaps": "review_approve_with_gaps",
     "/api/review/retire": "review_retire",
     "/api/reset": "reset",
 }

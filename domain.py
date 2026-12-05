@@ -5,6 +5,7 @@ import logging
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from threading import Event, Lock, Thread
 from uuid import uuid4
 
@@ -121,6 +122,20 @@ def jira_settings(data):
     return {"auto_dottie": data.get("jira_settings", {}).get("auto_dottie", True)}
 
 
+def override_review_token(data, proposal, source, gaps):
+    status = review_status(proposal)
+    if (not source or not proposal.get("draft") or not gaps
+            or status not in WAITING_FOR_ANALYST | {"awaiting_review"}):
+        return None
+    # The confirmation belongs to this workspace, wording, and evidence.
+    snapshot = [
+        data["generation"], proposal["id"], proposal_identity(proposal), status,
+        proposal["active_revision"], len(proposal["review_history"]), proposal["topic"],
+        proposal["draft"], source["resolution"], gaps,
+    ]
+    return sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def public(data, **extra):
     active = {source_identity(ticket): ticket for ticket in data["tickets"] if ticket.get("resolution")}
     archived = {source_identity(ticket): ticket for ticket in archived_tickets(data)}
@@ -140,6 +155,7 @@ def public(data, **extra):
             "reviewer": proposal.get("reviewer", data["actors"]["reviewer"]),
             "review_status": status, "evidence_gaps": gaps,
             "evidence_request": request, "archived_source": is_archived,
+            "override_token": override_review_token(data, proposal, ticket, gaps),
             "publishable": bool(proposal.get("draft")) and not gaps and status == "awaiting_review",
         }
         proposals[proposal["id"]] = view
@@ -199,21 +215,26 @@ def source_for(data, proposal):
                  if source_identity(ticket) == proposal_identity(proposal)), None)
 
 
+def active_revision_for(proposal):
+    number = proposal["active_revision"]
+    return next((revision for revision in proposal["revisions"]
+                 if revision["number"] == number and revision["retired_at"] is None), None)
+
+
 def article_for(data, topic):
     if not topic or topic == "unknown":
         return None
     for proposal in data["proposals"]:
-        number = proposal["active_revision"]
-        if topic == proposal["topic"] and number is not None:
-            revision = next(revision for revision in proposal["revisions"] if revision["number"] == number)
-            if revision["retired_at"] is None:
-                source = source_for(data, proposal)
-                if not source:
-                    continue
-                source_topic = explicit_topic(source["question"])
-                if source_topic != "unknown" and source_topic != topic:
-                    continue
-                return {"key": proposal["key"], "revision": number, "title": revision["title"]}, revision["steps"]
+        revision = active_revision_for(proposal)
+        if not revision or topic != revision.get("topic", proposal["topic"]):
+            continue
+        source = source_for(data, proposal)
+        if not source:
+            continue
+        source_topic = explicit_topic(source["question"])
+        if source_topic != "unknown" and source_topic != topic:
+            continue
+        return {"key": proposal["key"], "revision": revision["number"], "title": revision["title"]}, revision["steps"]
     return None
 
 
@@ -976,7 +997,8 @@ class Demo:
                 raise DemoError("Open evidence on the resolved ticket linked to a pending proposal.", 409)
             previous = ticket["resolution"]
             resolution = record_resolution(data, ticket, body, previous["id"])
-            if proposal["active_revision"] and resolution["topic"] != proposal["topic"]:
+            active = active_revision_for(proposal)
+            if active and active.get("topic", proposal["topic"]) not in {"unknown", resolution["topic"]}:
                 raise DemoError("A published article keeps its application scope. Submit a separate fix for another application.", 409)
             baseline = {key: proposal[key] for key in ("title", "steps", "applicability")}
             scope, _ = resolution_details(resolution)
@@ -1077,15 +1099,26 @@ class Demo:
             return public(data, proposal=proposal)
 
     def review_approve(self, body):
+        return self.publish_review(body)
+
+    def review_approve_with_gaps(self, body):
+        return self.publish_review(body, override_token=field(body, "override_token", limit=64))
+
+    def publish_review(self, body, *, override_token=None):
         with self.store.edit() as data:
             proposal = entry(data, "proposals", field(body, "id", limit=32), "id")
             source = source_for(data, proposal)
-            if not proposal["draft"] or review_status(proposal) != "awaiting_review":
-                raise DemoError("Publishing requires a draft awaiting reviewer approval.", 409)
             archived = source is not None and not any(source is ticket for ticket in data["tickets"])
             gaps = proposal_gaps(proposal, source, archived=archived)
-            if gaps:
-                raise DemoError("Approval needs " + ", ".join(gap["label"].lower() for gap in gaps) + ".", 409)
+            if override_token is not None:
+                token = override_review_token(data, proposal, source, gaps)
+                if token is None or token != override_token:
+                    raise DemoError("The draft or evidence changed. Reopen publication with gaps to review it again.", 409)
+            else:
+                if not proposal["draft"] or review_status(proposal) != "awaiting_review":
+                    raise DemoError("Publishing requires a draft awaiting reviewer approval.", 409)
+                if gaps:
+                    raise DemoError("Approval needs " + ", ".join(gap["label"].lower() for gap in gaps) + ".", 409)
             existing = article_for(data, proposal["topic"])
             if existing and existing[0]["key"] != proposal["key"]:
                 raise DemoError("This topic already has an active article. Edit it to publish a new revision.", 409)
@@ -1094,15 +1127,22 @@ class Demo:
             if proposal["active_revision"] is not None:
                 previous = proposal["revisions"][proposal["active_revision"] - 1]
                 previous["superseded_at"] = approved_at
-            proposal["revisions"].append(proposal["draft"] | {
-                "number": number, "approved_by": ACTORS["reviewer"], "approved_at": approved_at,
+            reviewer = data["actors"]["reviewer"]
+            revision = proposal["draft"] | {
+                "number": number, "approved_by": reviewer, "approved_at": approved_at,
                 "retired_at": None, "topic": proposal["topic"],
                 "search_terms": proposal.get("search_terms", []),
-            })
-            proposal["review_history"].append({
-                "action": "Approved and published", "by": data["actors"]["reviewer"], "at": approved_at,
+            }
+            decision = {
+                "action": "Approved and published", "by": reviewer, "at": approved_at,
                 "detail": f"Published revision {number}.",
-            })
+            }
+            if override_token is not None:
+                revision["approval_override"] = {"evidence_gaps": gaps}
+                decision.update(action="Approved and published with gaps", evidence_gaps=gaps,
+                                detail=f"Published revision {number} with recorded evidence gaps.")
+            proposal["revisions"].append(revision)
+            proposal["review_history"].append(decision)
             proposal.update(active_revision=number, draft=None, status="published", review_status="approved")
             return public(data, proposal=proposal)
 
