@@ -14,6 +14,7 @@ import { jiraAutomationV6, slackEvidenceV6 } from './v6.mjs';
 import { reviewerOverrideV7 } from './v7.mjs';
 import { incompleteReview } from './incomplete-review.mjs';
 import { convertPolicyDraft, supportPolicy } from './support-policy.mjs';
+import { manualFlagging } from './manual-flagging.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const runDirectory = join(root, 'verification', 'runs', `workflow-${Date.now()}`);
@@ -367,6 +368,7 @@ const workflows = {
   'incomplete-review': withHelpers(incompleteReview),
   'support-policy': withHelpers(supportPolicy),
   'support-policy-conversion': withHelpers(convertPolicyDraft),
+  'manual-flagging': withHelpers(manualFlagging),
 };
 for (const caseName of requestedCases) assert.ok(Object.hasOwn(workflows, caseName), `Unknown verification case ${caseName}`);
 for (const [name, test] of Object.entries(workflows)) {

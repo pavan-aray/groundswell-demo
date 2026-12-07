@@ -12,6 +12,7 @@ from uuid import uuid4
 from dottie import DottieUnavailable
 from fixture_cleanup import is_shipped_fixture, remove_shipped_fixture
 from fixtures import ACTORS, ROUTING, initial_state
+from knowledge_sheet import approved_row
 from review_workflow import REVIEWABLE_KINDS, WAITING_FOR_ANALYST, evidence_gaps, review_status
 from support import (
     APPLICATIONS, FAILED_STEP, active_revision_for, application_name, explicit_topic, normalized,
@@ -546,10 +547,11 @@ def existing_event(records, event, text, *, kind=None):
 
 
 class Demo:
-    def __init__(self, store, dottie, router=None):
+    def __init__(self, store, dottie, router=None, *, knowledge=None):
         self.store = store
         self.dottie = dottie
         self.router = router
+        self.knowledge = knowledge
         self.wake_review = Event()
         self.wake_jira = Event()
         self.stopping = Event()
@@ -558,6 +560,29 @@ class Demo:
 
     def state(self):
         return public(self.store.read())["state"]
+
+    def sheet_answer(self, classification, question, channel, decision, generation):
+        if not self.knowledge:
+            return None, None
+        data = self.store.read()
+        assert_generation(data, generation)
+        preview = answer_with_guide(data, classification, question, channel, decision)
+        citation = preview["article"]
+        row = approved_row(data, citation) if citation else None
+        return (citation, self.knowledge.lookup(row)) if row else (None, None)
+
+    def apply_knowledge_source(self, answer, lookup):
+        if not answer["article"]:
+            return
+        citation, result = lookup
+        if result and answer["article"] == citation:
+            if result["source"] == "google_sheet":
+                answer["text"] = result["text"]
+            answer["knowledge_source"] = {key: value for key, value in result.items() if key != "text"}
+        elif self.knowledge:
+            answer["knowledge_source"] = {
+                "source": "sqlite", "detail": "The active revision changed during lookup.",
+            }
 
     def classify(self, question, history):
         intent = small_talk(question)
@@ -727,6 +752,7 @@ class Demo:
         history = [msg["text"] for msg in support_messages(thread, employee["id"]) if msg["id"] != employee["id"]]
         classification = self.classify(employee["text"], history)
         decision = self.routing_preview(classification, [*history[-3:], employee["text"]])
+        lookup = self.sheet_answer(classification, employee["text"], "slack", decision, generation)
         with self.store.edit() as data:
             assert_generation(data, generation)
             thread = entry(data, "slack_threads", thread["id"], "id")
@@ -734,6 +760,7 @@ class Demo:
             if previous and (not retry or previous["answer"]["kind"] != "unavailable"):
                 return public(data, thread=thread)
             answer = answer_with_guide(data, classification, employee["text"], "slack", decision)
+            self.apply_knowledge_source(answer, lookup)
             reply = {
                 "id": previous["id"] if previous else uuid4().hex, "author": "dottie",
                 "text": answer["text"], "answer": answer, "at": stamp(), "in_reply_to": employee["id"],
@@ -857,10 +884,12 @@ class Demo:
         question, history = jira_request_context(ticket)
         classification = self.classify(question, history)
         decision = self.routing_preview(classification, [*history, question])
+        lookup = self.sheet_answer(classification, question, "jira", decision, generation)
         with self.store.edit() as data:
             assert_generation(data, generation)
             ticket = entry(data, "tickets", ticket["key"])
             answer = answer_with_guide(data, classification, question, "jira", decision)
+            self.apply_knowledge_source(answer, lookup)
             answer["employee_draft"] = employee_safe_draft(answer)
             answer.update(
                 consulted_at=started, consulted_by=JIRA_INTAKE if automatic else data["actors"]["analyst"],
@@ -1163,7 +1192,12 @@ class Demo:
             proposal["revisions"].append(revision)
             proposal["review_history"].append(decision)
             proposal.update(active_revision=number, draft=None, status="published", review_status="approved")
-            return public(data, proposal=proposal)
+            result = public(data, proposal=proposal)
+            row = approved_row(data, {"key": proposal["key"], "revision": number}) if self.knowledge else None
+        if row:
+            sheet = self.knowledge.lookup(row)
+            result["knowledge_sync"] = {key: value for key, value in sheet.items() if key != "text"}
+        return result
 
     def review_retire(self, body):
         with self.store.edit() as data:

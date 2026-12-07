@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from domain import Demo, DemoError, Store
 from dottie import DEFAULT_ENDPOINT, Dottie
+from knowledge_sheet import KnowledgeSheet
 
 
 ROOT = Path(__file__).resolve().parent
@@ -83,7 +84,8 @@ class Walkthroughs:
             directory / "routing", enable_live=False, snapshot_dir=source.snapshot_dir,
             sheet_reference_dir=source.sheet_reference_dir,
         ) if source else None
-        demo = Demo(Store(directory / "demo.sqlite3", start_paused=True), self.rehearsal.dottie, route)
+        demo = Demo(Store(directory / "demo.sqlite3", start_paused=True), self.rehearsal.dottie, route,
+                    knowledge=self.rehearsal.knowledge)
         self.active[workspace_id] = demo
         demo.start_background()
         return demo
@@ -118,7 +120,11 @@ def handler_for(demo, port, walkthroughs=None):
                 "configured": False, "connected": False,
                 "guide_error": "Google Sheets is disabled for this isolated device test.",
             }
-            return {"storage_path": str(self.demo.store.path), "guide": guide, "workspace": self.workspace_kind}
+            knowledge = self.demo.knowledge
+            return {
+                "storage_path": str(self.demo.store.path), "guide": guide, "workspace": self.workspace_kind,
+                "knowledge": knowledge.status(self.demo.store.read()["generation"]) if knowledge else None,
+            }
 
         def redirect(self, location):
             self.send_response(303)
@@ -174,15 +180,16 @@ def handler_for(demo, port, walkthroughs=None):
                 self.json(self.sources())
                 return
             if path in {"/api/sources/oauth/start", "/api/sources/oauth/callback", "/api/routing/oauth/callback"}:
-                if not self.demo.router:
+                router = self.demo.knowledge.router if self.demo.knowledge else self.demo.router
+                if not router:
                     self.json({"error": "Google Sheets is disabled for this instance."}, 409)
                     return
                 base_url = f"http://{self.headers['Host']}"
                 try:
                     if path.endswith("/start"):
-                        self.redirect(self.demo.router.start_sign_in(base_url))
+                        self.redirect(router.start_sign_in(base_url))
                     else:
-                        self.demo.router.finish_sign_in(base_url, parse_qs(address.query))
+                        router.finish_sign_in(base_url, parse_qs(address.query))
                         self.redirect("/#sources")
                 except (ValueError, RuntimeError, OSError) as error:
                     self.json({"error": str(error)}, 409)
@@ -319,7 +326,7 @@ def main():
     parser.add_argument("--ollama-url", help="Use this loopback Ollama endpoint without starting a helper.")
     parser.add_argument("--model-timeout", type=float, default=30, help="Seconds to wait for a local inference.")
     parser.add_argument("--routing-dir", type=Path, help="Use a designated routing configuration inside this demo.")
-    parser.add_argument("--no-sheet", action="store_true", help="Use just the downloaded routing snapshot.")
+    parser.add_argument("--no-sheet", action="store_true", help="Use the local routing snapshot and SQLite knowledge.")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not 0.1 <= args.model_timeout <= 300:
         parser.error("Provide a valid TCP port and model timeout of 0.1 to 300 seconds.")
@@ -342,7 +349,7 @@ def main():
         parser.error("The routing directory must be a separate subdirectory of this demo.")
     snapshot_dir = routing_dir if (routing_dir / "guide-source.json").is_file() else default_routing
     router = SheetRouter(routing_dir, enable_live=live, snapshot_dir=snapshot_dir)
-    demo = Demo(store, dottie, router)
+    demo = Demo(store, dottie, router, knowledge=KnowledgeSheet(router) if live else None)
     walkthroughs = Walkthroughs(demo)
     try:
         with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(demo, args.port, walkthroughs)) as server:

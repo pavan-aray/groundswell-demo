@@ -211,6 +211,8 @@ function modelDialogContent() {
       ${answer.intent ? `<dt>Intent</dt><dd>${esc(answer.intent)}</dd>` : ""}
       ${answer.topic ? `<dt>Topic</dt><dd>${esc(answer.topic)}</dd>` : ""}
       <dt>Approved revision</dt><dd>${answer.article ? citation(answer.article) : "None for this request"}</dd>
+      ${answer.knowledge_source ? `<dt>Answer source</dt><dd data-testid="diagnostic-knowledge-source">${esc(knowledgeSourceLabel(answer.knowledge_source))}
+        ${answer.knowledge_source.detail ? `<p class="small">${esc(answer.knowledge_source.detail)}</p>` : ""}</dd>` : ""}
       ${answer.reason ? `<dt>Request detail</dt><dd>${esc(answer.reason)}</dd>` : ""}` : ""}
     </dl>
     ${attempts.length > 1 ? `<details class="spaced"><summary>Request attempts (${attempts.length})</summary>
@@ -452,6 +454,7 @@ function analystEvidence(ticket) {
       <div class="actions">${pill(proposalLabel(item), waiting || blocked ? "amber" : "blue")}
         ${editable ? button("Edit evidence", "jira-evidence-focus", "", "jira-edit-evidence") : blocked ? `<a class="button primary" href="${evidenceHref(ticket.key)}" data-testid="jira-edit-evidence">Edit evidence</a>` : ""}
       </div></div>
+    ${item.draft ? '<p class="small spaced">This draft’s wording becomes available to Dottie after publication.</p>' : ""}
     ${lastRequest?.detail ? `<div class="callout warning"><h4>Reviewer note</h4>${copy(lastRequest.detail)}
       <p class="small spaced">${esc(lastRequest.by || lastRequest.actor)} · ${timestamp(lastRequest.at, true)}</p></div>` : ""}
     ${editable ? `<form class="fields evidence-editor" data-form="jira-resubmit" data-proposal="${esc(link.id)}" data-testid="jira-evidence-form">
@@ -742,6 +745,19 @@ function proposalLabel(item) {
     (item.status === "published" && item.draft ? "Published + draft" : proposalStatus[item.status] || item.status);
 }
 
+const linkedProposalMessage = proposal => `${proposal.key} linked · ${proposalLabel(proposal)}.`;
+
+function knowledgeSourceLabel(result) {
+  return result.source === "google_sheet" ? `Google Sheets · Approved Knowledge · Row ${result.row}` : "Local SQLite fallback";
+}
+
+function publicationNotice(result, suffix = "") {
+  const published = `${result.proposal.key} revision ${result.proposal.active_revision} published${suffix}.`;
+  const sheet = result.knowledge_sync;
+  if (!sheet) return published;
+  return `${published} ${sheet.source === "google_sheet" ? `Saved to Approved Knowledge · Row ${sheet.row}.` : `Saved in local SQLite. ${sheet.detail}`}`;
+}
+
 function awaitsAnalyst(item) {
   return ["needs_evidence", "returned_to_analyst"].includes(item.review_status);
 }
@@ -980,6 +996,7 @@ function renderSources() {
     ${sourcesError ? `<div class="actions spaced">${button("Retry", "source-load", "", "source-retry")}</div>` : ""}
   </div></section>`;
   const guide = sources.guide || {};
+  const knowledge = sources.knowledge;
   const allowLive = guide.live_enabled !== false;
   const linkedSheet = Boolean(guide.sheet_url);
   const localSnapshot = guide.source === "snapshot";
@@ -995,12 +1012,24 @@ function renderSources() {
           : guide.can_sign_in ? "Google sign-in needed" : "Windows Desktop OAuth setup needed";
   const connection = localSnapshot ? snapshotLabel : verified ? "Guide access verified"
     : sheetAccess;
+  const knowledgeAccess = knowledge?.connected ? "Signed in on Windows"
+    : knowledge?.can_sign_in ? "Google sign-in needed" : "Windows Desktop OAuth setup needed";
+  const knowledgeStatus = knowledge?.last_lookup;
   return `<section class="surface">
     ${header}
     <div class="source-grid">
       <section class="source-card">
-        <div class="detail-head"><div><h3>Approved knowledge — local SQLite</h3><p>Review publishes answers to this workspace’s local database.</p></div></div>
-        <dl class="evidence"><dt>Database path</dt><dd class="source-value" data-testid="source-storage-path">${esc(sources.storage_path)}</dd></dl>
+        <div class="detail-head"><div><h3>Approved knowledge — ${knowledge?.sheet_url ? "Google Sheet" : "local SQLite"}</h3>
+          <p>${knowledge?.sheet_url ? "Dottie checks the Approved Knowledge tab for each matching answer. Review drafts and the local fallback stay in SQLite." : "This database stores the workspace’s flagged drafts and published revisions."}</p></div></div>
+        <dl class="evidence">
+          ${knowledge?.sheet_url ? `<dt>Approved answers</dt><dd>${sourceLink(knowledge.sheet_url, "docs.google.com", "Open the private Sheet", "source-knowledge-sheet")} · ${esc(knowledge.tab)}</dd>
+          <dt>Windows app access</dt><dd data-testid="source-knowledge-access">${esc(knowledgeAccess)}</dd>` : ""}
+          ${knowledgeStatus ? `<dt>Last knowledge sync or lookup</dt><dd data-testid="source-knowledge-last-lookup">${esc(knowledgeSourceLabel(knowledgeStatus))}
+            ${knowledgeStatus.detail ? `<p class="small">${esc(knowledgeStatus.detail)}</p>` : ""}</dd>` : ""}
+          <dt>Local database</dt><dd class="source-value" data-testid="source-storage-path">${esc(sources.storage_path)}</dd>
+        </dl>
+        ${!allowLive && knowledge?.can_sign_in && !knowledge.connected ? '<div class="actions spaced"><a class="button primary" href="/api/sources/oauth/start" data-testid="source-knowledge-sign-in">Connect Google Sheets</a></div>' : ""}
+        ${!allowLive && knowledge?.sheet_url && !knowledge.connected && knowledge.sign_in_help ? `<p class="small copy spaced">${esc(knowledge.sign_in_help)}</p>` : ""}
       </section>
       <section class="source-card">
         <div class="detail-head"><div><h3>Routing guide — Google Sheet or local snapshot</h3><p>The guide holds assignment rules and support contacts for handoffs.</p></div><span data-testid="source-connection">${pill(connection, localSnapshot ? "blue" : verified ? "green" : "amber")}</span></div>
@@ -1211,7 +1240,7 @@ async function publishWithGaps(confirm) {
   confirm.textContent = "Publishing…";
   const result = await perform(async () => accept(await api("review/approve-with-gaps", decision)), {
     pending: "Publishing this draft with recorded evidence gaps…",
-    success: response => `${response.proposal.key} revision ${response.proposal.active_revision} published with gaps.`
+    success: response => publicationNotice(response, " with gaps")
   });
   if (result) {
     modal.close();
@@ -1415,7 +1444,7 @@ function handleAction(action, element) {
       break;
     case "jira-flag":
       return perform(async () => accept(await api("jira/flag", {key: currentTicket})), {
-        success: "Resolution flagged for Dottie. Open Knowledge review to see the proposal."
+        success: result => linkedProposalMessage(result.proposal)
       });
     case "review-run":
       return perform(async () => {
@@ -1453,7 +1482,7 @@ function handleAction(action, element) {
         return openOverrideDialog();
       }
       return perform(async () => accept(await api("review/approve", {id: currentProposal})), {
-        success: result => `${result.proposal.key} revision ${result.proposal.active_revision} is published for Slack and Jira.`
+        success: publicationNotice
       });
     case "proposal-confirm-with-gaps":
       return publishWithGaps(element);
@@ -1525,9 +1554,7 @@ function handleForm(form, submitter) {
         const {finish, ...fields} = values;
         return accept(await api("jira/resolve", {...fields, key: currentTicket, flag: finish === "flag"}));
       }, {
-        success: result => result.proposal
-          ? `Resolved and flagged for Dottie review · ${result.proposal.key}.`
-          : "Resolution recorded on the local ticket."
+        success: result => result.proposal ? linkedProposalMessage(result.proposal) : "Resolution recorded on the local ticket."
       });
     case "jira-resubmit":
       return perform(async () => {

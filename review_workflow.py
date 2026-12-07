@@ -11,7 +11,7 @@ PROCEDURE_ACTION = re.compile(
     re.I,
 )
 ADDRESS_ONLY = re.compile(
-    r"(?:go to\s+|visit\s+|open\s+|at\s+)?(?:https?://)?[\w.-]+\.[A-Za-z]{2,}"
+    r"(?:go(?:t)?\s+to\s+|visit\s+|open\s+|at\s+)?(?:https?://)?[\w.-]+\.[A-Za-z]{2,}"
     r"(?:/[^\s]*)?[.!]?",
     re.I,
 )
@@ -30,13 +30,28 @@ ROUTING_NOTE = re.compile(
 EMPLOYEE_ACTION = re.compile(r"(?:^|[.!?;\n]\s*)(?:\d+[.)]\s*)?(?:please\s+)?"
                              r"(?:open|select|sign\s+in|log\s+in|navigate|choose|submit|complete|enter|"
                              r"click|download|install|verify|search|reset|enable|disable|upload|launch|restart)\b", re.I)
+NAVIGATION_START = re.compile(r"^(?:please\s+)?(?:go(?:t)?\s+to|navigate\s+to|open|visit)\s+", re.I)
+PATH_SEPARATOR = re.compile(r"[>→›»]")
+PATH_LABEL = re.compile(r"[\w][\w .&+'’()/#-]*")
+
+
+def has_navigation_path(steps):
+    for line in steps.splitlines():
+        if ROUTING_NOTE.search(line) or CONTACT_NOTE.search(line):
+            continue
+        path, directed = NAVIGATION_START.subn("", line.strip(), count=1)
+        labels = [label.strip() for label in PATH_SEPARATOR.split(path.rstrip(".!"))]
+        if len(labels) >= (2 if directed else 3) and all(PATH_LABEL.fullmatch(label) for label in labels):
+            return True
+    return False
 
 
 def has_procedure(steps):
     steps = steps.strip()
-    return bool(
-        steps and not ADDRESS_ONLY.fullmatch(steps)
-        and (not ROUTING_NOTE.search(steps) or EMPLOYEE_ACTION.search(steps))
+    if not steps or ADDRESS_ONLY.fullmatch(steps):
+        return False
+    return has_navigation_path(steps) or bool(
+        (not ROUTING_NOTE.search(steps) or EMPLOYEE_ACTION.search(steps))
         and (PROCEDURE_ACTION.search(steps) or APPROVAL.search(steps))
     )
 
