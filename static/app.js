@@ -5,6 +5,7 @@ const workspaceStorageKey = "groundswell-walkthrough";
 const names = {slack: "Slack", jira: "Jira", knowledge: "Knowledge review", sources: "Data sources"};
 const categories = {
   reusable: "Reusable directions",
+  support_policy: "Support policy",
   routing_only: "Routing only",
   permission: "One-off permission grant",
   unconfirmed: "Unconfirmed guess",
@@ -329,11 +330,13 @@ function ticketList(tickets, empty) {
 }
 
 const evidenceFieldNames = {
-  scope: "topic", applicability: "applicability", procedure: "steps", confirmation: "confirmation", kind: "kind"
+  scope: "topic", applicability: "applicability", procedure: "steps", confirmation: "confirmation",
+  policy_basis: "policy_basis", kind: "kind"
 };
 const sourceEvidenceGaps = item => (item.evidence_gaps ?? []).filter(gap => Object.hasOwn(evidenceFieldNames, gap.code));
 
 function resolutionFields(resolution = {}, {evidence = false, confirmations = [], gaps = []} = {}) {
+  const policy = resolution.kind === "support_policy";
   const topic = resolution.application || (resolution.topic === "groundswell_access" ? "Groundswell" : resolution.topic !== "unknown" ? resolution.topic : "") || "";
   const selected = confirmations.find(entry => entry.id === resolution.confirmation_message_id && entry.text === resolution.confirmation);
   const fieldsWithGaps = new Map(gaps.map(gap => [evidenceFieldNames[gap.code], gap]));
@@ -348,27 +351,49 @@ function resolutionFields(resolution = {}, {evidence = false, confirmations = []
       ${gap ? `<p class="small evidence-field-detail" id="${id(name)}-gap">${esc(gap.detail || gap.label)}</p>` : ""}
     </div>`;
   };
-  const textarea = (name, value, limit, placeholder, required = false) =>
-    `<textarea name="${name}" maxlength="${limit}" ${attributes(name)}${required ? " required" : ""} placeholder="${placeholder}">
+  const textarea = (name, value, limit, placeholder, {required = false, disabled = false} = {}) =>
+    `<textarea name="${name}" maxlength="${limit}" ${attributes(name)}${required ? " required" : ""}${disabled ? " disabled" : ""} placeholder="${placeholder}">
 ${esc(value)}</textarea>`;
   const confirmationPicker = confirmations.length ? `<div class="resolution-field">
     <label for="${id("confirmation-record")}">Use recorded employee confirmation</label>
-    <select id="${id("confirmation-record")}" name="confirmation_message_id" data-confirmation-select${test(evidence ? "jira-evidence-confirmation-record" : "jira-resolution-confirmation-record")}>
+    <select id="${id("confirmation-record")}" name="confirmation_message_id" data-confirmation-select${test(evidence ? "jira-evidence-confirmation-record" : "jira-resolution-confirmation-record")}${policy ? " disabled" : ""}>
       <option value="">Enter confirmation below</option>
       ${confirmations.map(entry => `<option value="${esc(entry.id)}" data-confirmation-text="${esc(entry.text)}"${selected?.id === entry.id ? " selected" : ""}>${esc(clamped(entry.text, 110))}</option>`).join("")}
     </select>
   </div>` : "";
+  const conditional = (mode, shown, content) =>
+    `<div class="fields" data-resolution-mode="${mode}"${shown ? "" : " hidden"}>${content}</div>`;
   const fields = {
     topic: field("topic", "App or service", `<input name="topic" maxlength="120" ${attributes("topic")} value="${esc(topic)}" placeholder="For example, Claude">`),
-    kind: field("kind", "Resolution type", `<select name="kind" ${attributes("kind")}>${Object.entries(categories).map(([value, label]) => `<option value="${value}"${resolution.kind === value ? " selected" : ""}>${label}</option>`).join("")}</select>`),
-    applicability: field("applicability", "Request applicability", textarea("applicability", resolution.applicability, 1000, "Who can use this fix, and for what request?")),
-    steps: field("steps", "Verified steps or fix", textarea("steps", resolution.steps, 4000, "Describe what the employee did and what worked", true)),
-    confirmation: confirmationPicker + field("confirmation", "Employee confirmation", textarea("confirmation", resolution.confirmation, 4000, "What did the employee confirm?")),
+    kind: field("kind", "Resolution type", `<select name="kind" data-resolution-kind ${attributes("kind")}>${Object.entries(categories).map(([value, label]) => `<option value="${value}"${resolution.kind === value ? " selected" : ""}>${label}</option>`).join("")}</select>`),
+    applicability: field("applicability", "Request applicability", textarea("applicability", resolution.applicability, 1000, "Who does this apply to, and for what request?")),
+    steps: field("steps", `<span data-resolution-steps-label>${resolutionStepsLabel(policy)}</span>`,
+      textarea("steps", resolution.steps, 4000, resolutionStepsPlaceholder(policy), {required: true})),
+    confirmation: conditional("confirmation", !policy, confirmationPicker + field("confirmation", "Employee confirmation",
+      textarea("confirmation", resolution.confirmation, 4000, "What did the employee confirm?", {disabled: policy}))),
+    policy_basis: conditional("policy", policy, field("policy_basis", "Policy source or verification",
+      textarea("policy_basis", resolution.policy_basis, 1000, "Which policy, owner, or documented decision verifies this?", {disabled: !policy}))),
     title: field("title", "Article title", `<input name="title" maxlength="180" ${attributes("title")} value="${esc(resolution.title)}" placeholder="Optional. Leave blank to use a title based on the resolution.">`)
   };
-  if (!evidence) return `<div class="field-group">${fields.topic}${fields.kind}</div>${fields.applicability}${fields.steps}${fields.confirmation}${fields.title}`;
+  if (!evidence) return `<div class="field-group">${fields.topic}${fields.kind}</div>${fields.applicability}${fields.steps}${fields.confirmation}${fields.policy_basis}${fields.title}`;
   const order = new Set([...fieldsWithGaps.keys(), ...Object.keys(fields)]);
   return [...order].map(name => fields[name]).join("");
+}
+
+const resolutionStepsLabel = policy => policy ? "Employee-facing policy" : "Verified steps or fix";
+const resolutionStepsPlaceholder = policy => policy
+  ? "Write the support policy as Dottie should tell the employee" : "Describe what the employee did and what worked";
+
+function updateResolutionMode(select) {
+  const policy = select.value === "support_policy";
+  const form = select.form;
+  for (const group of form.querySelectorAll("[data-resolution-mode]")) {
+    const shown = group.dataset.resolutionMode === (policy ? "policy" : "confirmation");
+    group.hidden = !shown;
+    for (const control of group.querySelectorAll("textarea, select")) control.disabled = !shown;
+  }
+  form.querySelector("[data-resolution-steps-label]").textContent = resolutionStepsLabel(policy);
+  form.elements.namedItem("steps").placeholder = resolutionStepsPlaceholder(policy);
 }
 
 const evidenceHref = key => href("jira", key, "evidence");
@@ -614,14 +639,17 @@ function jiraDetails(ticket, archived = false) {
     ${ticket.history.length ? `<ol class="clean-list">${ticket.history.map(event => `<li class="event"><strong>${esc(event.from || "New request")} → ${esc(event.to)}</strong> <span class="small">·</span> ${timestamp(event.at, true)}<p class="small">${esc(event.reason)}</p></li>`).join("")}</ol>` : '<p class="small">No recorded assignment changes.</p>'}
   </div>`;
   const notes = ticket.private_notes.length ? `<div class="content"><h4 class="section-title">Private analyst notes</h4><ul class="clean-list">${ticket.private_notes.map(note => `<li class="event">${copy(note.text)}${timestamp(note.at, true)}</li>`).join("")}</ul></div>` : "";
+  const policyResolution = ticket.resolution?.kind === "support_policy";
   const documented = ticket.resolution ? `<div class="content"><h4 class="section-title">Resolution</h4>
     <div class="pills">${pill(categories[ticket.resolution.kind] || ticket.resolution.kind, "blue")}${ticket.flagged ? pill("Flagged for Dottie", "purple") : pill("Unflagged")}</div>
     <dl class="evidence">
       ${ticket.resolution.title ? `<dt>Article title</dt><dd data-testid="jira-resolved-title">${esc(ticket.resolution.title)}</dd>` : ""}
       ${ticket.resolution.application || ticket.resolution.topic ? `<dt>Applies to</dt><dd>${esc(ticket.resolution.application || (ticket.resolution.topic === "groundswell_access" ? "Groundswell" : ticket.resolution.topic))}</dd>` : ""}
       ${ticket.resolution.applicability ? `<dt>Request applicability</dt><dd class="copy">${esc(ticket.resolution.applicability)}</dd>` : ""}
-      <dt>Instructions or fix</dt><dd class="copy">${esc(ticket.resolution.steps)}</dd>
-      <dt>Employee confirmation</dt><dd class="copy">${esc(ticket.resolution.confirmation || "Not recorded")}</dd>
+      <dt>${policyResolution ? "Employee-facing policy" : "Instructions or fix"}</dt><dd class="copy">${esc(ticket.resolution.steps)}</dd>
+      ${policyResolution
+        ? `<dt>Policy source or verification</dt><dd class="copy">${esc(ticket.resolution.policy_basis || "Not recorded")}</dd>`
+        : `<dt>Employee confirmation</dt><dd class="copy">${esc(ticket.resolution.confirmation || "Not recorded")}</dd>`}
       <dt>Recorded by</dt><dd>${esc(ticket.resolution.by)} · ${timestamp(ticket.resolution.at, true)}</dd>
     </dl>
     ${!archived && !ticket.flagged ? `<div class="actions spaced">${button("Flag resolution for Dottie", "jira-flag", "", "jira-flag")}</div>` : ""}
@@ -747,6 +775,13 @@ function proposalDetails(item, linkedRevision) {
   const rejected = decisions.findLast(entry => entry.action === "Rejected draft");
   const visible = revision ?? item.draft ?? active ?? last(item.revisions) ?? rejected?.draft ?? item;
   const source = proposalSource(item);
+  const kind = visible.kind ?? (visible.number && item.kind === "support_policy" ? "reusable" : item.kind);
+  const policy = kind === "support_policy";
+  const answerType = policy ? "policy" : "instructions";
+  const policyBasis = visible.number
+    ? visible.policy_basis : visible.policy_basis ?? item.policy_basis ?? source?.resolution?.policy_basis;
+  const activeTopic = active?.topic ?? item.topic;
+  const available = active && visible.number === active.number && !active.retired_at && activeTopic && activeTopic !== "unknown";
   const application = item.application ?? source?.resolution?.application;
   const searchTerms = Array.isArray(item.search_terms) ? item.search_terms : [];
   const isEditing = editingProposal === item.id;
@@ -790,7 +825,7 @@ function proposalDetails(item, linkedRevision) {
   </form>` : "";
   const form = `<form class="fields" data-form="proposal-save">
     <label>Article title<input name="title" required maxlength="180" value="${esc(visible.title || item.title)}"></label>
-    <label>Proposed instructions<textarea class="steps" name="steps" data-testid="proposal-steps" required maxlength="4000">
+    <label>Proposed ${answerType}<textarea class="steps" name="steps" data-testid="proposal-steps" required maxlength="4000">
 ${esc(visible.steps)}</textarea></label>
     <label>Applicability<textarea name="applicability" required maxlength="1000">
 ${esc(visible.applicability || item.applicability)}</textarea></label>
@@ -799,12 +834,14 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
   const routeNote = item.trigger === "flag" || item.trigger === "manual_flag" ? "Analyst flagged the resolution" : "Review found the resolution in the handoff history";
   const status = proposalLabel(item);
   const tagTone = waiting || item.draft || status === "Published with gaps" ? "amber" : item.status === "published" ? "green" : item.status === "rejected" ? "red" : "";
-  const statusNote = active && item.draft
+  const statusNote = available
+    ? "Dottie can use this published revision for matching new Slack and Jira requests in this workspace."
+    : active && item.draft
     ? `Revision ${item.active_revision} stays active while the draft is reviewed.`
     : waiting ? "The assigned analyst can add evidence and resubmit on the source ticket."
       : item.status === "retired" ? "Fresh requests no longer use this article."
         : item.status === "rejected" ? "This draft was rejected."
-          : item.draft && canPublish ? "Dottie can use these instructions after approval." : "";
+          : item.draft ? "Dottie can use this draft after it is published in this workspace." : "";
   const revisionList = item.revisions.length ? `<ul class="clean-list">${[...item.revisions].reverse().map(entry =>
     `<li class="event"><strong><a href="${href("knowledge", item.key, entry.number)}">Revision ${esc(entry.number)}</a></strong> ${entry.number === item.active_revision ? pill("Active", "green") : entry.retired_at ? pill("Retired") : entry.superseded_at ? pill("Superseded") : ""}
     ${entry.approval_override ? `<span data-testid="revision-approval-override">${pill("Published with gaps", "amber")}</span>` : ""}
@@ -830,20 +867,22 @@ ${esc(visible.applicability || item.applicability)}</textarea></label>
   return `<div class="content" data-testid="proposal-details">
     <div class="detail-head"><div><p>${esc(item.key)} · Source <a href="${proposalSourceHref(item)}">${esc(item.source_key)}${item.archived_source ? " · Archived" : ""}</a> · Reviewer ${esc(item.reviewer || state.actors.reviewer)}</p><h3 tabindex="-1">${esc(visible.title || item.title)}</h3></div>
       ${pill(status, tagTone)}</div>
-    ${statusNote ? `<p class="small spaced">${esc(statusNote)}</p>` : ""}
+    ${statusNote ? `<p class="small spaced" data-testid="proposal-status-note">${esc(statusNote)}</p>` : ""}
     ${approval}
     <div class="proposal-columns spaced">
       <section class="evidence-card">
-        <h4>${revision ? `Reviewed instructions · revision ${esc(revision.number)}` : item.draft ? "Proposed instructions" : item.status === "rejected" ? "Rejected instructions" : "Reviewed instructions"}</h4>
+        <h4>${revision ? `Reviewed ${answerType} · revision ${esc(revision.number)}` : item.draft ? `Proposed ${answerType}` : item.status === "rejected" ? `Rejected ${answerType}` : `Reviewed ${answerType}`}</h4>
         ${isEditing ? form : `<div data-testid="proposal-preview">${copy(visible.steps)}</div>`}
         ${actions ? `<div class="actions spaced">${actions}</div>` : ""}
         ${evidenceForm}
       </section>
       <section class="evidence-card">
         <h4>Evidence from <a href="${proposalSourceHref(item)}">${esc(item.source_key)}</a></h4>
-        <div class="pills">${pill(categories[item.kind] || item.kind, item.kind === "reusable" ? "green" : "amber")}${item.trigger !== "flag" ? pill("Unflagged at discovery") : ""}</div>
+        <div class="pills">${pill(categories[kind] || kind, kind === "reusable" || policy ? "green" : "amber")}${item.trigger !== "flag" ? pill("Unflagged at discovery") : ""}</div>
         ${source ? `<p><strong>Source request</strong></p>${copy(source.question)}` : ""}
-        <p><strong>Employee confirmation</strong></p>${copy(item.confirmation || "Confirmation not recorded.")}
+        ${policy
+          ? `<p><strong>Policy source or verification</strong></p><div data-testid="proposal-policy-basis">${copy(policyBasis || "Policy source not recorded.")}</div>`
+          : `<p><strong>Employee confirmation</strong></p>${copy(item.confirmation || "Confirmation not recorded.")}`}
         <p><strong>Applicability</strong></p>${copy(visible.applicability || item.applicability)}
         ${source?.resolution && Object.hasOwn(source.resolution, "applicability") && source.resolution.applicability !== visible.applicability
           ? `<p><strong>Source request applicability</strong></p>${copy(source.resolution.applicability || "Applicability not recorded.")}` : ""}
@@ -891,7 +930,10 @@ function renderKnowledge() {
   return `<section class="surface">
     ${workspaceHeader("knowledge", `Reviewer view · ${esc(state.actors.reviewer)}`, button("Run review now", "review-run", "primary", "review-run"))}
     <div class="review-overview">
-      <div class="pills">${pill(`${count} published`, count ? "green" : "")}${pill(`${queued} awaiting review`, queued ? "amber" : "")}${waiting ? pill(`${waiting} with analyst`, "blue") : ""}</div>
+      <div>
+        <div class="pills">${pill(`${count} published`, count ? "green" : "")}${pill(`${queued} awaiting review`, queued ? "amber" : "")}${waiting ? pill(`${waiting} with analyst`, "blue") : ""}</div>
+        <p class="small spaced" data-testid="review-publication-explanation">Review creates drafts. Publishing a revision makes it available to Dottie in this workspace.</p>
+      </div>
       <p data-testid="review-last-run">${esc(runSummary(schedule.last_run))}${schedule.last_run?.at ? ` · ${timestamp(schedule.last_run.at)}` : ""}</p>
     </div>
     <details class="schedule-details"${scheduleOpen ? " open" : ""}>
@@ -909,7 +951,7 @@ function renderKnowledge() {
         <div class="list-items" data-testid="review-queue">${queueCards(queue) || '<p class="list-empty">No proposals awaiting work.</p>'}</div>
         ${archive.length ? `<h3>Article history</h3><div class="list-items">${queueCards(archive)}</div>` : ""}
       </aside>
-      <div class="workspace-detail">${current ? proposalDetails(current, revision) : '<div class="content"><div class="empty-message"><h3>Find reusable fixes</h3><p>Run a review to find tickets resolved as reusable directions, including unflagged fixes that still need evidence.</p></div></div>'}</div>
+      <div class="workspace-detail">${current ? proposalDetails(current, revision) : '<div class="content"><div class="empty-message"><h3>Find reusable knowledge</h3><p>Run a review to find reusable fixes and support policies, including unflagged cases that still need evidence.</p></div></div>'}</div>
     </div>
   </section>`;
 }
@@ -957,11 +999,11 @@ function renderSources() {
     ${header}
     <div class="source-grid">
       <section class="source-card">
-        <div class="detail-head"><div><h3>Approved knowledge — local SQLite</h3><p>Knowledge revisions and demo records for this workspace</p></div></div>
+        <div class="detail-head"><div><h3>Approved knowledge — local SQLite</h3><p>Review publishes answers to this workspace’s local database.</p></div></div>
         <dl class="evidence"><dt>Database path</dt><dd class="source-value" data-testid="source-storage-path">${esc(sources.storage_path)}</dd></dl>
       </section>
       <section class="source-card">
-        <div class="detail-head"><div><h3>Routing guide — Google Sheet or local snapshot</h3><p>Assignment rules for local handoffs</p></div><span data-testid="source-connection">${pill(connection, localSnapshot ? "blue" : verified ? "green" : "amber")}</span></div>
+        <div class="detail-head"><div><h3>Routing guide — Google Sheet or local snapshot</h3><p>The guide holds assignment rules and support contacts for handoffs.</p></div><span data-testid="source-connection">${pill(connection, localSnapshot ? "blue" : verified ? "green" : "amber")}</span></div>
         <dl class="evidence">
           <dt>Guide Sheet</dt><dd class="source-value">${linkedSheet ? sourceLink(guide.sheet_url, "docs.google.com", "Open the private demo Sheet", "source-sheet-link") : "No Sheet reference is set."}</dd>
           <dt>Windows app access</dt><dd data-testid="source-sheet-access">${esc(sheetAccess)}</dd>
@@ -1611,6 +1653,10 @@ document.addEventListener("input", event => {
 document.addEventListener("change", async event => {
   if (event.target.matches('[data-testid="jira-auto-dottie"]')) {
     await saveJiraSettings(event.target);
+    return;
+  }
+  if (event.target.matches("[data-resolution-kind]")) {
+    updateResolutionMode(event.target);
     return;
   }
   if (event.target.matches("[data-confirmation-select]")) {

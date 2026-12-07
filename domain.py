@@ -12,9 +12,9 @@ from uuid import uuid4
 from dottie import DottieUnavailable
 from fixture_cleanup import is_shipped_fixture, remove_shipped_fixture
 from fixtures import ACTORS, ROUTING, initial_state
-from review_workflow import WAITING_FOR_ANALYST, evidence_gaps, review_status
+from review_workflow import REVIEWABLE_KINDS, WAITING_FOR_ANALYST, evidence_gaps, review_status
 from support import (
-    APPLICATIONS, FAILED_STEP, application_name, explicit_topic, normalized,
+    APPLICATIONS, FAILED_STEP, active_revision_for, application_name, explicit_topic, normalized,
     guide_intent, proposal_title, request_context, request_type, resolution_topic, search_terms,
     small_talk, terms_in, ticket_title,
 )
@@ -24,7 +24,7 @@ DOTTIE = "Dottie"
 JIRA_INTAKE = "Jira Intake"
 JIRA_INTAKE_TEXT = "Request received. An analyst should review the details and determine the next step."
 MODEL_NAME = "qwen3:1.7b"
-RESOLUTION_KINDS = {"reusable", "permission", "unconfirmed", "article_miss", "routing_only"}
+RESOLUTION_KINDS = REVIEWABLE_KINDS | {"permission", "unconfirmed", "article_miss", "routing_only"}
 LOG = logging.getLogger(__name__)
 
 
@@ -215,12 +215,6 @@ def source_for(data, proposal):
                  if source_identity(ticket) == proposal_identity(proposal)), None)
 
 
-def active_revision_for(proposal):
-    number = proposal["active_revision"]
-    return next((revision for revision in proposal["revisions"]
-                 if revision["number"] == number and revision["retired_at"] is None), None)
-
-
 def article_for(data, topic):
     if not topic or topic == "unknown":
         return None
@@ -348,8 +342,10 @@ def record_resolution(data, ticket, body, resolution_id):
         if reported_topic != "unknown" and topic != "unknown" and reported_topic != topic:
             raise DemoError("The selected application conflicts with the request or recorded steps. Review the source.", 409)
     application = application_name(topic, chosen if chosen and topic not in APPLICATIONS and topic != "unknown" else "")
-    confirmation = field(body, "confirmation", required=False, verbatim=True)
-    message_id = field(body, "confirmation_message_id", required=False, limit=128)
+    support_policy = kind == "support_policy"
+    policy_basis = field(body, "policy_basis", required=False, limit=1000, verbatim=True) if support_policy else None
+    confirmation = field(body, "confirmation", required=False, verbatim=True) if not support_policy else ""
+    message_id = field(body, "confirmation_message_id", required=False, limit=128) if not support_policy else ""
     if message_id:
         message = next((m for m in ticket.get("employee_messages", [])
                         if m["id"] == message_id and m["kind"] == "confirmation"), None)
@@ -358,14 +354,19 @@ def record_resolution(data, ticket, body, resolution_id):
         if confirmation.strip() and confirmation != message["text"]:
             raise DemoError("Use the selected confirmation verbatim, or choose manual evidence.", 409)
         confirmation = message["text"]
-    return {
+    default_title = (f"{application} support policy" if support_policy and application
+                     else proposal_title(topic, application, steps, ticket["title"]))
+    resolution = {
         "id": resolution_id, "steps": steps, "confirmation": confirmation,
         "confirmation_message_id": message_id or None,
         "kind": kind, "topic": topic, "application": application, "by": data["actors"]["analyst"],
         "applicability": field(body, "applicability", required=False, limit=1000, verbatim=True),
-        "title": field(body, "title", required=False, limit=180) or proposal_title(topic, application, steps, ticket["title"]),
+        "title": field(body, "title", required=False, limit=180) or default_title,
         "at": stamp(),
     }
+    if support_policy:
+        resolution["policy_basis"] = policy_basis
+    return resolution
 
 
 def support_answer(thread, employee_message):
@@ -436,6 +437,8 @@ def answer_with_guide(data, classification, question, channel, decision):
 
 def resolution_review_reason(resolution, gaps):
     kind = resolution["kind"]
+    if kind == "support_policy":
+        return "The analyst recorded a support policy."
     if kind == "routing_only":
         return "The analyst recorded an assignment or contact without verified reusable steps."
     if kind == "permission":
@@ -495,7 +498,7 @@ def run_review(data, trigger):
             continue
         result["inspected"] += 1
         kind = resolution["kind"]
-        if kind != "reusable":
+        if kind not in REVIEWABLE_KINDS:
             skipped = result["skipped_by_kind"]
             skipped[kind] = skipped.get(kind, 0) + 1
             continue
@@ -579,6 +582,9 @@ class Demo:
             intent = "clarify"
         elif (topic == "aam" and question.strip().startswith("(")
               and request_type(question, history, "") == "access request"):
+            intent = "access"
+        elif (topic != "unknown" and intent in {"clarify", "other"}
+              and request_type(question, [], "") == "access request"):
             intent = "access"
         elif intent == "directions" and topic == "unknown" and classification["topic"] in APPLICATIONS:
             intent = "clarify"
@@ -1142,8 +1148,10 @@ class Demo:
             revision = proposal["draft"] | {
                 "number": number, "approved_by": reviewer, "approved_at": approved_at,
                 "retired_at": None, "topic": proposal["topic"],
-                "search_terms": proposal.get("search_terms", []),
+                "search_terms": proposal.get("search_terms", []), "kind": proposal["kind"],
             }
+            if proposal["kind"] == "support_policy":
+                revision["policy_basis"] = source["resolution"].get("policy_basis", "")
             decision = {
                 "action": "Approved and published", "by": reviewer, "at": approved_at,
                 "detail": f"Published revision {number}.",

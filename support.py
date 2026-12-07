@@ -37,15 +37,23 @@ def terms_in(text, term):
     return bool(term) and f" {term} " in f" {normalized(text)} "
 
 
-def explicit_topic(text):
-    found = [topic for topic, aliases in APPLICATIONS.items() if any(terms_in(text, alias) for alias in aliases)]
-    if len(found) == 1:
-        return found[0]
-    if not found and GIVING.search(text) and MATCH.search(text):
+def exact_topics(text, scopes):
+    return {topic for topic, aliases in scopes.items() if any(terms_in(text, alias) for alias in aliases)}
+
+
+def implicit_topic(text):
+    if GIVING.search(text) and MATCH.search(text):
         return GROUNDSWELL
-    if not found and terms_in(text, "Okta"):
+    if terms_in(text, "Okta"):
         return "okta"
     return "unknown"
+
+
+def explicit_topic(text):
+    found = exact_topics(text, APPLICATIONS)
+    if found:
+        return next(iter(found)) if len(found) == 1 else "unknown"
+    return implicit_topic(text)
 
 
 def application_name(topic, fallback=""):
@@ -67,21 +75,40 @@ def search_terms(topic, label):
     return list(APPLICATIONS.get(topic, (label,))) if label else []
 
 
+def active_revision_for(proposal):
+    number = proposal["active_revision"]
+    return next((revision for revision in proposal["revisions"]
+                 if revision["number"] == number and revision["retired_at"] is None), None)
+
+
 def request_context(question, history, data=None):
-    topic = explicit_topic(question)
-    if topic == "unknown":
-        topic = next((found for text in reversed(history[-3:]) if (found := explicit_topic(text)) != "unknown"), "unknown")
-    if topic == "unknown" and data:
-        # Custom scopes come from existing case records. Draft/review text
-        # cannot enter the answering context.
-        known = {ticket.get("topic"): ticket.get("application") for ticket in data["tickets"]
-                 if ticket.get("topic") and ticket.get("application")}
-        for text in (question, *reversed(history[-3:])):
-            matches = [key for key, label in known.items() if terms_in(text, label)]
-            if len(matches) == 1:
-                topic = matches[0]
-                break
-    return topic
+    data = data or {}
+    approved = {}
+    for proposal in data.get("proposals", ()):
+        revision = active_revision_for(proposal)
+        if revision:
+            topic = revision.get("topic", proposal["topic"])
+            if topic and topic != "unknown":
+                approved.setdefault(topic, set()).update(revision.get("search_terms", ()))
+
+    # A ticket can identify its service during handoff. Only a published
+    # revision contributes approved aliases, and draft text is never searched.
+    provisional = {}
+    for ticket in data.get("tickets", ()):
+        topic, label = ticket.get("topic"), ticket.get("application")
+        if topic and topic != "unknown" and label:
+            provisional.setdefault(topic, set()).add(label)
+
+    for text in (question, *reversed(history[-3:])):
+        matches = exact_topics(text, APPLICATIONS) | exact_topics(text, approved)
+        if not matches:
+            matches = exact_topics(text, provisional)
+        if matches:
+            return next(iter(matches)) if len(matches) == 1 else "unknown"
+        topic = implicit_topic(text)
+        if topic != "unknown":
+            return topic
+    return "unknown"
 
 
 def small_talk(text):

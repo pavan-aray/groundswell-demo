@@ -20,6 +20,7 @@ MISSING_CONFIRMATION = {
     "no response", "not fixed", "did not work", "still blocked", "still not working",
 }
 WAITING_FOR_ANALYST = {"needs_evidence", "returned_to_analyst"}
+REVIEWABLE_KINDS = {"reusable", "support_policy"}
 CONTACT_NOTE = re.compile(r"@|\b(?:managed by|contact|mailbox|reach (?:him|her|them|out)|e-?mail|via slack)\b", re.I)
 ROUTING_NOTE = re.compile(
     r"\b(?:the (?:routing guide|ticket assignment guide|guide) lists|handles access|"
@@ -64,6 +65,15 @@ def evidence_gaps(resolution, draft=None):
             "code": "applicability", "label": "Request applicability",
             "detail": "Which requests does this fix apply to?",
         })
+    support_policy = resolution.get("kind") == "support_policy"
+    if support_policy:
+        basis = normalized(resolution.get("policy_basis") or "")
+        if basis in MISSING_CONFIRMATION or basis in {"yes", "confirmed", "verified"}:
+            gaps.append({
+                "code": "policy_basis", "label": "Policy source or verification",
+                "detail": "Identify the policy source or record who verified this support boundary.",
+            })
+        return gaps
     if not has_procedure(resolution.get("steps", "")):
         gaps.append({
             "code": "procedure", "label": "Reusable steps",

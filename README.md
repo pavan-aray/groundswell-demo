@@ -28,7 +28,7 @@ Use **Start clean walkthrough** in the sidebar for a separate empty SQLite datab
 4. Open **Document resolution** and enter the verified steps and actual confirmation. You can select the recorded confirmation from this ticket. **Resolve and flag for Dottie review** saves the resolution and opens a linked proposal for review, including any missing proof.
 5. In **Knowledge review**, follow **Add missing evidence** if needed. Fill the prefilled source form and choose **Save and resubmit to reviewer** to return directly to that proposal. Select **Approve and publish** to make the reviewed revision available to fresh Slack requests and new Jira consultations.
 
-Expand **Review schedule** in Knowledge review to enable, pause, or change the interval. **Run review now** invokes the same job. Both scans queue tickets resolved as **Reusable directions**, including unflagged fixes with missing evidence, and link each resolution to one proposal. They report which resolution types they skipped. The reviewer still decides whether to publish. A fresh or reset instance has no resolution to discover. **Reset demo data** saves a SQLite backup in the workspace's `backups/` directory before clearing active records.
+Expand **Review schedule** in Knowledge review to enable, pause, or change the interval. **Run review now** invokes the same job. Both scans queue tickets resolved as **Reusable directions** or **Support policy**, including unflagged resolutions with missing evidence, and link each resolution to one proposal. They report which resolution types they skipped. The reviewer still decides whether to publish. A fresh or reset instance has no resolution to discover. **Reset demo data** saves a SQLite backup in the workspace's `backups/` directory before clearing active records.
 
 ## Evidence and reviewer decisions
 
@@ -37,6 +37,8 @@ Flagging a resolved Jira ticket creates a linked proposal in the assigned local 
 For a pending draft with incomplete evidence, **Approve and publish** opens a confirmation that lists the gaps. Choose **Publish with gaps** to publish the current wording as a revision marked **Published with gaps**. The approval records the reviewer, time, and missing evidence. A revision with no app or service scope is kept in history and needs a scoped revision before Dottie can retrieve it.
 
 From a proposal, click **Add missing evidence** to open its editable source form, or open the linked ticket from Jira's **Evidence requests** queue. The Jira ticket also has an evidence-edit action when its source still has missing proof. Record the app, which requests the fix applies to, the verified steps, and the employee's actual confirmation. **Save and resubmit** returns directly to the same proposal. Choose **Approve and publish** once it is enabled. The app preserves the previous evidence and reviewer edits and records each request, resubmission, approval, and rejection. All queue activity is simulated.
+
+Use **Support policy** to document which services IT covers. Enter the employee-facing wording, its applicability, and the policy source or who verified it. The reviewer can publish that wording without requiring an employee troubleshooting confirmation.
 
 ## Present the shared integration from Jira
 
@@ -48,6 +50,8 @@ From a proposal, click **Add missing evidence** to open its editable source form
 ## Data sources
 
 Slack, Jira, and the knowledge review table are simulated. SQLite stores the rehearsal threads, assignments, and review history at `state/demo.sqlite3`. The model interprets the employee's wording and recent messages through Ollama on loopback. The app uses that intent and the evidence in the request to select the application's active approved revision. Reviewer titles and instructions remain editable, and titles do not control retrieval scope.
+
+Publication updates the current workspace’s SQLite knowledge. A new Slack message or Jira consultation can immediately retrieve the approved wording and its revision. Qwen’s model weights and the guide Sheet’s routing rows are independent of publication.
 
 **Data sources** labels **Approved knowledge — local SQLite** with the active database path and **Routing guide — Google Sheet or local snapshot** with the guide source and latest access result. The source, version, matched row, and guide-listed owner or contact appear on the ticket. The **Demo Service Desk** queue can hold contact-only cases and cases with no matching service or an unavailable guide.
 
